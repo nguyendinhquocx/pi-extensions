@@ -1,6 +1,6 @@
 {
   "name": "@narumitw/pi-codex-compact",
-  "version": "0.56.6",
+  "version": "0.56.10",
   "description": "Responses compaction protocols for compatible Pi providers.",
   "type": "module",
   "license": "MIT",
@@ -34,7 +34,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@narumitw/pi-tui-kit": "^0.71.0"
+    "@narumitw/pi-tui-kit": "^0.75.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
@@ -45,7 +45,7 @@
     "@earendil-works/pi-agent-core": "1.6.0",
     "@earendil-works/pi-ai": "1.6.0",
     "@earendil-works/pi-coding-agent": "1.6.0",
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.10",
     "esbuild": "0.28.2",
     "typescript": "7.0.2"
   },

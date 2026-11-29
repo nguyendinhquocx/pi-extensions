@@ -1,23 +1,27 @@
 import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isDestinationConflict } from "@narumitw/pi-sync-daemon";
 import { showDaemonStatus } from "../daemon/daemon-status-ui.js";
 import { CompletedDirectionalRecoveryError } from "../daemon/directional-recovery.js";
 import { type PiDaemonClient, piDaemonClient, remoteOperation } from "../daemon/pi-client.js";
-import { loadSettingsConfig, sessionTokenWarnings, syncSessionsWarnings } from "../settings/config.js";
 import { activeLocalConfigPath, createLocalConfigDocument, localConfigPath } from "../settings/config-file.js";
 import { localConfigTemplate, readLocalConfigObject } from "../settings/settings-store.js";
-import type { AnySyncConfig } from "../settings/settings-types.js";
 import { throwIfAborted } from "../sync/signals.js";
 import { syncErrorGuidance } from "../sync/sync-error-guidance.js";
 import { errorMessage, isSyncDecisionRequiredError, SetupPullRequiresUiError } from "../sync/sync-errors.js";
 import type { SyncLoaders } from "../sync/sync-loaders.js";
-import { RemoteSelectionMismatchError, syncSessionsSelected } from "../sync/sync-policy.js";
-import { automaticSyncSummary } from "../ui/automatic-sync-summary.js";
-import type { RunRouteResult } from "../ui/cancellable-operation.js";
+import { RemoteSelectionMismatchError } from "../sync/sync-policy.js";
+import type { DirectionalIntent, RunRouteIntent, RunRouteResult } from "../ui/cancellable-operation.js";
 import { trackOperationDialogs } from "../ui/operation-dialogs.js";
-import { startupTransferSummary } from "../ui/sync-behavior.js";
 import { setSyncStatus } from "../ui/sync-status.js";
 import { safeTerminalText } from "../ui/terminal-text.js";
-import { parseOptions, resolveSyncCommand, splitArgs, usage, validateCommandOptions } from "./command.js";
+import {
+  parseOptions,
+  resolveSyncCommand,
+  retiredSyncCommandGuidance,
+  splitArgs,
+  usage,
+  validateCommandOptions,
+} from "./command.js";
 import type { CommandOptions } from "./command-types.js";
 
 export async function executeRecoveryCommand(
@@ -75,32 +79,34 @@ export async function executeCommand(
   setup?: string,
   onDialog?: (active: boolean) => void,
   retryRefusal = false,
-  directionalFingerprint?: string,
+  intent?: RunRouteIntent,
 ): Promise<RunRouteResult> {
   ctx = trackOperationDialogs(ctx, onDialog);
+  const directional = intent?.intent === "read-diff" ? undefined : intent;
   try {
-    const directionalClient = directionalFingerprint === undefined ? undefined : piDaemonClient(ctx);
+    const directionalClient = directional === undefined ? undefined : piDaemonClient(ctx);
     const command = await resolveSyncCommand(rawArgs, ctx);
     if (signal?.aborted || !command) return { kind: "completed" };
     const { subcommand, rest } = command;
-    if (directionalClient && directionalFingerprint !== undefined) {
+    const retired = retiredSyncCommandGuidance(subcommand);
+    if (retired) {
+      ctx.ui.notify(retired, "warning");
+      return { kind: "failed" };
+    }
+    if (directionalClient && directional) {
       if ((subcommand !== "push" && subcommand !== "pull") || rest.length || !setup || retryRefusal)
         throw new Error("Invalid directional action.");
-      return await runDirectionalAction(
-        directionalClient,
-        ctx,
-        subcommand,
-        setup,
-        directionalFingerprint,
-        signal,
-        onCommit,
-      );
+      return await runDirectionalAction(directionalClient, ctx, subcommand, setup, directional, signal, onCommit);
     }
     const options = parseOptions(rest);
     if (setup !== undefined) options.setup = setup;
     if (signal) options.signal = signal;
     if (onCommit) options.onCommit = onCommit;
     validateCommandOptions(subcommand, options);
+    if (intent?.intent === "read-diff") {
+      if (subcommand !== "diff" || !setup || rest.length) throw new Error("Invalid diff review action.");
+      options.diffReviewFingerprint = intent.fingerprint;
+    }
     if (retryRefusal) throw new Error("Model retries are no longer supported. Use reviewed manual sync.");
 
     switch (subcommand) {
@@ -146,37 +152,22 @@ export async function executeCommand(
       case "init":
         await initConfig(ctx, signal);
         return { kind: "completed" };
-      case "config":
-        await showConfig(ctx, options);
-        return { kind: "completed" };
       case "files": {
         const { showFileSelection } = await import("../ui/file-selection.js");
         throwIfAborted(options.signal);
         await showFileSelection(ctx, options.setup, options.signal);
         return { kind: "completed" };
       }
-      case "status": {
-        const operations = await loaders.operations();
-        throwIfAborted(options.signal);
-        await operations.status(ctx, options);
-        return { kind: "completed" };
-      }
       case "diff": {
         const operations = await loaders.operations();
         throwIfAborted(options.signal);
-        await operations.diff(ctx, options);
-        return { kind: "completed" };
+        const result = await operations.diff(ctx, options);
+        return { kind: result === "close" ? "closed" : "completed" };
       }
       case "conflicts": {
         const { showConflicts } = await import("../sync/conflict-review.js");
         throwIfAborted(options.signal);
         await showConflicts(ctx, options);
-        return { kind: "completed" };
-      }
-      case "doctor": {
-        const operations = await loaders.operations();
-        throwIfAborted(options.signal);
-        await operations.doctor(ctx, options);
         return { kind: "completed" };
       }
       case "push": {
@@ -222,7 +213,7 @@ export async function executeCommand(
   } catch (error) {
     if (signal?.aborted) return { kind: "failed" };
     setSyncStatus(ctx, undefined);
-    if (directionalFingerprint !== undefined) {
+    if (directional) {
       ctx.ui.notify(safeTerminalText(errorMessage(error)).slice(0, 1200), "error");
       return { kind: "failed" };
     }
@@ -243,26 +234,32 @@ async function runDirectionalAction(
   ctx: ExtensionCommandContext,
   direction: "push" | "pull",
   setup: string,
-  fingerprint: string,
+  directional: DirectionalIntent,
   signal: AbortSignal | undefined,
   onCommit: (() => void) | undefined,
 ): Promise<RunRouteResult> {
   try {
     const operation = `${direction}.foreground`;
-    const intent = { setup, fingerprint };
-    const result = (await client.run(operation, intent, signal, ctx, onCommit)) as
-      | { outcome?: "applied" | "cancelled"; message?: string }
-      | undefined;
-    if (!client.canReportDirectionalResult() || (signal?.aborted && result?.outcome !== "applied"))
-      return { kind: "failed" };
+    const result = await client.run(operation, { setup, ...directional }, signal, ctx, onCommit);
+    if (!client.canReportDirectionalResult()) return { kind: "failed" };
     if (
-      !result ||
+      signal?.aborted &&
+      !(result && typeof result === "object" && "outcome" in result && result.outcome === "applied")
+    )
+      return { kind: "failed" };
+    if (directional.intent === "reject-conflicts" && isDestinationConflict(result))
+      return { kind: "destination-conflict" };
+    if (
+      typeof result !== "object" ||
+      result === null ||
+      !("outcome" in result) ||
       (result.outcome !== "applied" && result.outcome !== "cancelled") ||
-      (result.message !== undefined && typeof result.message !== "string")
+      ("message" in result && typeof result.message !== "string")
     ) {
       throw new Error("Invalid result from directional synchronization.");
     }
-    if (result.message) ctx.ui.notify(safeTerminalText(result.message), "info");
+    if ("message" in result && typeof result.message === "string" && result.message)
+      ctx.ui.notify(safeTerminalText(result.message), "info");
     return signal?.aborted ? { kind: "failed" } : { kind: "completed", outcome: result.outcome };
   } catch (error) {
     const completed = error instanceof CompletedDirectionalRecoveryError;
@@ -305,96 +302,4 @@ async function initConfig(ctx: ExtensionCommandContext, signal?: AbortSignal) {
   await createLocalConfigDocument(localConfigTemplate(), signal);
   throwIfAborted(signal);
   ctx.ui.notify(`Created ${configPath}. Add a storage connection and sync setup before syncing.`, "info");
-}
-
-async function showConfig(ctx: ExtensionCommandContext, options: CommandOptions) {
-  const config = await loadSettingsConfig(options.setup);
-  throwIfAborted(options.signal);
-  const warnings = [
-    ...(config.backend.type === "s3" ? sessionTokenWarnings(config.backend.profile) : []),
-    ...syncSessionsWarnings(config),
-  ];
-  const storageLines = configStorageLines(config);
-  ctx.ui.notify(
-    [
-      "pi-sync config:",
-      `sync setup: ${config.setupName}`,
-      `storage connection: ${config.connectionName}`,
-      ...storageLines,
-      `storage path: ${config.storagePath}`,
-      `automatic sync: ${automaticSyncSummary(config.automatic)}`,
-      `settings field merge: ${config.mergeSettings ? "On" : "Off"}`,
-      `machine-local settings.json fields: ${(config.localFields ?? []).map(safeTerminalText).join(", ") || "none"}`,
-      `startup transfer: ${startupTransferSummary(config)}`,
-      "Autonomous sync and Continuous sync are retired. Saved legacy flags have no effect.",
-      config.scope ? "sync scope: Pi agent directory" : `included content: ${config.include.join(", ") || "none"}`,
-      ...(config.scope
-        ? [
-            `excluded paths: ${config.exclude?.map(safeTerminalText).join(", ") || "none"}`,
-            `re-included paths: ${config.reinclude?.map(safeTerminalText).join(", ") || "none"}`,
-          ]
-        : []),
-      `sessions: ${syncSessionsSelected(config) ? "included" : "not included"}`,
-      `settings file: ${localConfigPath()}`,
-      ...warnings,
-    ].join("\n"),
-    warnings.length > 0 ? "warning" : "info",
-  );
-}
-
-function configStorageLines(config: AnySyncConfig) {
-  switch (config.backend.type) {
-    case "git":
-      return [
-        "kind: git",
-        `remote: ${displayGitRemote(config.backend.profile.remote)}`,
-        "authentication: existing Git/SSH credentials (not stored)",
-        `branch: ${config.backend.destination.branch}`,
-      ];
-    case "webdav":
-      return [
-        "kind: webdav",
-        `url: ${displayWebDavUrl(config.backend.profile.url, config.backend.profile.username)}`,
-        "username: configured (value hidden)",
-        "password: configured",
-      ];
-    case "s3":
-      return [
-        "kind: s3",
-        `endpoint: ${config.backend.profile.endpoint}`,
-        `bucket: ${config.backend.destination.bucket}`,
-        `region: ${config.backend.profile.region}`,
-        "access key id: configured",
-        "secret access key: configured",
-        `session token: ${config.backend.profile.sessionToken ? "configured" : "not configured"}`,
-      ];
-  }
-}
-
-function displayGitRemote(value: string | undefined) {
-  if (!value) return "missing";
-  try {
-    const url = new URL(value);
-    url.username = "";
-    url.password = "";
-    url.search = "";
-    url.hash = "";
-    return url.toString();
-  } catch {
-    return value.replace(/^(?:[^@\s]+@)?(?<host>[^:]+):.+$/u, "$<host>:…");
-  }
-}
-
-function displayWebDavUrl(value: string | undefined, username: string | undefined) {
-  if (!value) return "missing";
-  try {
-    const url = new URL(value);
-    url.username = "";
-    url.password = "";
-    url.search = "";
-    url.hash = "";
-    return username ? `${url.origin}/…` : `${url.origin}${url.pathname}`;
-  } catch {
-    return "invalid (value hidden)";
-  }
 }

@@ -33,10 +33,11 @@ export class SyncRpc {
   constructor(
     root: string,
     cwd: string,
-    extension: string,
+    extension: string | readonly string[],
     sessionDir?: string,
     private readonly signal?: AbortSignal,
     sessionFile?: string,
+    tools = "read,edit",
   ) {
     signal?.throwIfAborted();
     let ready!: () => void;
@@ -56,16 +57,14 @@ export class SyncRpc {
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
-        "--tools",
-        "read,edit",
+        ...(tools ? ["--tools", tools] : []),
         "--provider",
         "sync-rpc-fixture",
         "--model",
         "fixture",
         ...(sessionDir ? ["--session-dir", sessionDir] : []),
         ...(sessionFile ? ["--session", sessionFile] : []),
-        "-e",
-        extension,
+        ...(typeof extension === "string" ? [extension] : extension).flatMap((entry) => ["-e", entry]),
       ],
       {
         cwd,

@@ -1,6 +1,6 @@
 {
   "name": "@narumitw/pi-cache-hit-monitor",
-  "version": "0.1.5",
+  "version": "0.1.9",
   "description": "Pi extension that shows live prompt-cache reuse and cost diagnostics above the editor.",
   "type": "module",
   "license": "MIT",
@@ -32,7 +32,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@narumitw/pi-tui-kit": "^0.71.0"
+    "@narumitw/pi-tui-kit": "^0.75.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -43,7 +43,7 @@
     "@earendil-works/pi-ai": "1.6.0",
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@earendil-works/pi-tui": "1.6.0",
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.10",
     "typescript": "7.0.2"
   },
   "repository": {

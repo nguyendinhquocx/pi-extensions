@@ -1,6 +1,6 @@
 {
   "name": "@narumitw/pi-usage",
-  "version": "0.70.0",
+  "version": "0.70.4",
   "description": "Pi extension for provider usage, limits, reset times, API balances, and Codex Fast mode.",
   "type": "module",
   "license": "MIT",
@@ -62,7 +62,7 @@
     "@earendil-works/pi-ai": "1.6.0",
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@earendil-works/pi-tui": "1.6.0",
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.10",
     "esbuild": "0.28.2",
     "typescript": "7.0.2"
   },
@@ -72,6 +72,6 @@
     "directory": "packages/pi-usage"
   },
   "dependencies": {
-    "@narumitw/pi-tui-kit": "^0.71.0"
+    "@narumitw/pi-tui-kit": "^0.75.0"
   }
 }

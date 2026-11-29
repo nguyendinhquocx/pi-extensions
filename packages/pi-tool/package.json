@@ -1,6 +1,6 @@
 {
   "name": "@narumitw/pi-tool",
-  "version": "0.4.4",
+  "version": "0.4.8",
   "description": "Browse configured Pi tools and optionally show the active tool set.",
   "type": "module",
   "license": "MIT",
@@ -33,7 +33,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@narumitw/pi-tui-kit": "^0.71.0"
+    "@narumitw/pi-tui-kit": "^0.75.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
@@ -42,7 +42,7 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@earendil-works/pi-tui": "1.6.0",
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.10",
     "typescript": "7.0.2",
     "esbuild": "0.28.2"
   },

@@ -1,5 +1,39 @@
 # @narumitw/pi-chat
 
+## 0.1.19
+
+### Patch Changes
+
+- Updated dependencies [bb17df4]
+  - @narumitw/pi-tui-kit@0.75.0
+
+## 0.1.18
+
+### Patch Changes
+
+- Updated dependencies [802416f]
+  - @narumitw/pi-tui-kit@0.74.0
+
+## 0.1.17
+
+### Patch Changes
+
+- Updated dependencies [3cbbbc5]
+  - @narumitw/pi-tui-kit@0.73.0
+
+## 0.1.16
+
+### Patch Changes
+
+- 536b35b: Update AgentFS to Turso 0.8.4 and Chat to HyperDHT 6.37.0.
+
+## 0.1.15
+
+### Patch Changes
+
+- Updated dependencies [1d22c5f]
+  - @narumitw/pi-tui-kit@0.72.0
+
 ## 0.1.14
 
 ### Patch Changes

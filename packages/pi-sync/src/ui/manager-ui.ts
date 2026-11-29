@@ -13,7 +13,7 @@ import {
 } from "./manager-attention.js";
 import { recoverSyncAccess } from "./manager-recovery.js";
 import { dispatchManagerResult } from "./manager-result-dispatcher.js";
-import { backendStorageDescription, describeManagerState } from "./manager-state.js";
+import { describeManagerState } from "./manager-state.js";
 import { showSyncSettings } from "./settings-ui.js";
 import { showSyncSetupManager } from "./setup/setup-actions.js";
 import { showSetupSwitcher } from "./setup/setup-switcher.js";
@@ -52,12 +52,10 @@ export async function showSyncManager(
     | "pull"
     | "push"
     | "diff"
-    | "status"
     | "setups"
     | "connections"
     | "history"
     | "conflicts"
-    | "doctor"
     | "recover"
     | "daemon-recovery"
     | "refresh"
@@ -69,20 +67,37 @@ export async function showSyncManager(
   const directionalAction = async (direction: "push" | "pull", state: State, signal: AbortSignal) => {
     const review = state.manager.configReview;
     if (!review) return { kind: "stay" as const };
-    const result = await runCancellableOperation(
-      ctx,
-      direction === "push" ? "Pushing to remote…" : "Pulling from remote…",
-      direction,
-      runRoute,
-      {
-        commitAware: true,
-        cancelledMessage: direction === "push" ? "Push cancellation requested." : "Pull cancellation requested.",
-        target: review.setupName,
-        directionalFingerprint: review.fingerprint,
-        signal,
-        isCurrent,
-      },
-    );
+    const run = (intent: "reject-conflicts" | "review-force") =>
+      runCancellableOperation(
+        ctx,
+        intent === "review-force"
+          ? `Preparing Force ${direction} preview…`
+          : direction === "push"
+            ? "Pushing to remote…"
+            : "Pulling from remote…",
+        direction,
+        runRoute,
+        {
+          commitAware: true,
+          cancelAcrossDialogs: intent === "review-force",
+          cancelledMessage: direction === "push" ? "Push cancellation requested." : "Pull cancellation requested.",
+          target: review.setupName,
+          directional: { fingerprint: review.fingerprint, intent },
+          signal,
+          isCurrent,
+        },
+      );
+    let result = await run("reject-conflicts");
+    if (signal.aborted || !isCurrent()) return { kind: "close" as const };
+    if (result.kind === "destination-conflict") {
+      const choice = await showDirectionalConflict(menuContext, direction, review.setupName, signal, isCurrent);
+      if (signal.aborted || !isCurrent() || choice === "close") return { kind: "close" as const };
+      if (choice === "back") return { kind: "stay" as const };
+      if (!(await matchesManagerReview(review.fingerprint, signal)))
+        return { kind: signal.aborted || !isCurrent() ? ("close" as const) : ("stay" as const) };
+      result = await run("review-force");
+      if (signal.aborted || !isCurrent()) return { kind: "close" as const };
+    }
     const done =
       result.kind === "closed" ||
       (result.kind === "completed" && result.outcome === "applied") ||
@@ -116,13 +131,11 @@ export async function showSyncManager(
             id: item.id,
             label: ctx.mode === "tui" && item.id === "sync" ? "Sync…" : item.label,
             details: [item.description ?? "Review synced content."],
-            searchText: `${item.label} ${item.description ?? ""}`,
             disabled: item.disabled,
             disabledReason: item.disabledReason,
           })),
           action: "activate",
-          enableSearch: true,
-          viewportSize: 5,
+          viewportSize: 6,
           hint: "close",
         };
       },
@@ -211,48 +224,17 @@ export async function showSyncManager(
           commitAware: true,
           cancelAcrossDialogs: true,
           target: state.manager.configReview?.setupName,
-          cancelledMessage: "History review cancelled; no files were changed.",
+          cancelledMessage: "History review cancelled.",
         });
         return { kind: result.kind === "closed" ? "close" : "stay" };
       },
-      diff: async ({ state }) => {
-        const result = await runCancellableOperation(ctx, "Comparing local and remote…", "diff", runRoute, {
-          target: state.manager.configReview?.setupName,
-          signal: sessionSignal,
-        });
-        return { kind: result.kind === "closed" ? "close" : "stay" };
-      },
-      status: async ({ state }) => {
-        const result = await runCancellableOperation(ctx, "Checking remote status…", "status", runRoute, {
-          target: state.manager.configReview?.setupName,
-          signal: sessionSignal,
-        });
-        return { kind: result.kind === "closed" ? "close" : "stay" };
-      },
-      doctor: async ({ state, signal: actionSignal }) => {
-        const signal = sessionSignal ? AbortSignal.any([sessionSignal, actionSignal]) : actionSignal;
-        const validate = captureMutationOwner(ctx, signal);
-        const config = await loadConfig(state.manager.configReview?.setupName);
-        validate();
-        const confirmed = await ctx.ui.confirm(
-          "Run diagnostics?",
-          `Setup: ${safeTerminalText(config.setupName)}\nStorage: ${backendStorageDescription(config)}\nS3/R2 reads the latest pointer without writing. Git reads remote snapshots and checks its cache. WebDAV probes conditional writes and cleanup, and can repair a missing history entry. Possible-secret checks still run. This is not the read-only Check remote status action.`,
-          { signal },
-        );
-        if (signal.aborted) return { kind: "close" };
-        validate();
-        if (!confirmed) return { kind: "stay" };
-        const latest = await loadConfig();
-        validate();
-        if (syncCheckConfigFingerprint(config) !== syncCheckConfigFingerprint(latest)) {
-          ctx.ui.notify("Setup changed during diagnostics review; reopen Diagnostics.", "warning");
-          return { kind: "stay" };
-        }
-        const result = await runCancellableOperation(ctx, "Checking setup access…", "doctor", runRoute, {
-          signal,
-          target: config.setupName,
-        });
-        return { kind: result.kind === "closed" ? "close" : "stay" };
+      diff: async ({ state, signal }) => {
+        const review = state.manager.configReview;
+        if (!review) return { kind: "stay" };
+        const intent =
+          ctx.mode === "tui" ? { intent: "read-diff" as const, fingerprint: review.fingerprint } : undefined;
+        const result = await runRoute("diff", signal, undefined, review.setupName, undefined, undefined, intent);
+        return { kind: signal.aborted || !isCurrent() || result?.kind === "closed" ? "close" : "stay" };
       },
       "daemon-recovery": async ({ signal }) => {
         await runRoute("daemon recover", signal);
@@ -282,6 +264,21 @@ export async function showSyncManager(
       },
     },
   });
+  async function matchesManagerReview(fingerprint: string | undefined, signal: AbortSignal, settings = false) {
+    try {
+      const config = await (settings ? loadSettingsConfig() : loadConfig());
+      validateOwner();
+      signal.throwIfAborted();
+      if (fingerprint === syncCheckConfigFingerprint(config)) return true;
+    } catch {
+      if (!isCurrent() || signal.aborted) return false;
+    }
+    ctx.ui.notify(
+      "Sync setup changed while the manager was open. Review the refreshed setup before continuing.",
+      "warning",
+    );
+    return false;
+  }
   // Setup-specific actions must use the configuration shown by this screen, not
   // an active setup selected by another process while the menu was open.
   for (const action of [
@@ -292,31 +289,15 @@ export async function showSyncManager(
     "push",
     "history",
     "diff",
-    "status",
-    "doctor",
     "conflicts",
   ] as const) {
     const activate = menu.actions[action];
     menu.actions[action] = async (invocation) => {
       validateOwner();
       const review = invocation.state.manager.configReview;
-      let current = false;
-      try {
-        const config = await (action === "settings" ? loadSettingsConfig() : loadConfig());
-        validateOwner();
-        invocation.signal.throwIfAborted();
-        current = review?.fingerprint === syncCheckConfigFingerprint(config);
-      } catch {
-        if (!isCurrent() || invocation.signal.aborted) return { kind: "close" };
-      }
-      if (!current) {
-        ctx.ui.notify(
-          "Sync setup changed while the manager was open. Review the refreshed setup before continuing.",
-          "warning",
-        );
-        return { kind: "stay" };
-      }
-      return activate(invocation);
+      const matches = await matchesManagerReview(review?.fingerprint, invocation.signal, action === "settings");
+      if (invocation.signal.aborted || !isCurrent()) return { kind: "close" };
+      return matches ? activate(invocation) : { kind: "stay" };
     };
   }
   const menuContext: ExtensionCommandContext = {
@@ -370,6 +351,47 @@ export async function showSyncManager(
   });
 }
 
+async function showDirectionalConflict(
+  ctx: ExtensionCommandContext,
+  direction: "push" | "pull",
+  setup: string,
+  signal: AbortSignal,
+  isCurrent: () => boolean,
+): Promise<"review" | "back" | "close"> {
+  let selected = false;
+  const menu = defineMenu<undefined, "conflict", "choose", ExtensionCommandContext>({
+    start: "conflict",
+    screens: {
+      conflict: () => ({
+        kind: "choice",
+        title: `${direction === "push" ? "Push" : "Pull"} stopped · ${safeTerminalText(setup)}`,
+        lines: [
+          direction === "push"
+            ? "Push would overwrite remote changes since the last accepted sync."
+            : "Pull would overwrite local changes since the last accepted sync.",
+          "No content was written.",
+        ],
+        items: [
+          { id: "back", label: "Back" },
+          { id: "review", label: `Review Force ${direction}…` },
+        ],
+        action: "choose",
+        initialItemId: "back",
+        hint: ctx.mode === "rpc" ? "close" : "back",
+      }),
+    },
+    actions: {
+      choose: ({ itemId }) => {
+        selected = itemId === "review";
+        return { kind: "back" };
+      },
+    },
+  });
+  const result = await runMenu(ctx, menu, { getState: () => undefined, signal, isCurrent });
+  if (signal.aborted || !isCurrent() || result.kind !== "closed" || result.reason === "close") return "close";
+  return selected ? "review" : "back";
+}
+
 function syncMainMenuItem(
   label: string,
 ): ActionMenuItem<
@@ -378,14 +400,12 @@ function syncMainMenuItem(
   | "pull"
   | "push"
   | "diff"
-  | "status"
   | "switch"
   | "settings"
   | "setups"
   | "connections"
   | "history"
   | "conflicts"
-  | "doctor"
   | "recover"
   | "daemon-recovery"
   | "refresh"
@@ -397,11 +417,9 @@ function syncMainMenuItem(
     "Pull from remote": "pull",
     "Push to remote": "push",
     "View differences": "diff",
-    "Check remote status": "status",
     "Switch sync setup": "switch",
     Settings: "settings",
     History: "history",
-    Diagnostics: "doctor",
     "Review unresolved conflicts": "conflicts",
     "Restore sync access… (recommended)": "recover",
     "Stop daemon for recovery…": "daemon-recovery",
@@ -420,13 +438,11 @@ function syncMainMenuItem(
     action,
     description: {
       sync: "Merge changes on both sides.",
-      pull: "Remote → this device; replaces conflicting local files.",
-      push: "This device → remote; replaces conflicting remote files.",
+      pull: "Remote → this device; stops before overwriting local changes.",
+      push: "This device → remote; stops before overwriting remote changes.",
       diff: "Inspect changes; no transfer.",
-      status: "Check remote; no transfer.",
       settings: "Edit settings, setups, and storage connections.",
-      history: "Review snapshots and rollback.",
-      doctor: "Review backend diagnostics.",
+      history: "Review snapshots and recovery options.",
       switch: "Choose another sync setup.",
       conflicts: "Review unresolved file groups.",
       recover: "Review local lock recovery.",

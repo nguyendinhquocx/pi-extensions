@@ -1,6 +1,6 @@
 {
   "name": "@narumitw/pi-chat",
-  "version": "0.1.14",
+  "version": "0.1.19",
   "description": "Peer-to-peer chat extension for Pi.",
   "type": "module",
   "license": "MIT",
@@ -33,8 +33,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@narumitw/pi-tui-kit": "^0.71.0",
-    "hyperdht": "6.36.0",
+    "@narumitw/pi-tui-kit": "^0.75.0",
+    "hyperdht": "6.37.0",
     "hyperswarm": "4.17.2",
     "sodium-universal": "5.0.1"
   },
@@ -45,7 +45,7 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@earendil-works/pi-tui": "1.6.0",
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.10",
     "esbuild": "0.28.2",
     "typescript": "7.0.2"
   },

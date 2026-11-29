@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { test } from "vitest";
 import { createMockContext } from "../../../test/support.js";
+import { loadConfig } from "../src/settings/config.js";
 import { localConfigPath } from "../src/settings/config-file.js";
+import { readStateForConfig, writeStateForConfig } from "../src/state/sync-state-store.js";
 import { showSyncManager } from "../src/ui/manager-ui.js";
 import { withTempHome } from "./helpers.js";
 
@@ -88,6 +90,35 @@ for (const [setup, path, storage] of [
   });
 }
 
+const generatedSnapshotId = "2026-11-28T04-22-55-475Z-1234abcd";
+for (const mode of ["tui", "rpc"] as const) {
+  test.each([
+    ["no prior sync", undefined, "Never synced"],
+    ["generated snapshot ID", generatedSnapshotId, generatedSnapshotId],
+    ["oversized opaque ID", `old-${"界".repeat(30)}`, `old-${"界".repeat(17)}…`],
+    ["ID containing terminal escapes", "opaque-\u001b[31mref\u001b[0m", "opaque-ref"],
+  ])(`${mode} shows %s as plain text in the manager`, async (_case, snapshotId, expected) => {
+    await withSettings(async () => {
+      const config = await loadConfig();
+      if (snapshotId) {
+        await writeStateForConfig(config, { ...(await readStateForConfig(config)), lastAppliedSnapshot: snapshotId });
+      }
+      let frame = "";
+      const { ctx } = createMockContext({
+        mode,
+        select: async (title: string) => {
+          frame = title;
+          return undefined;
+        },
+      });
+      await showSyncManager(ctx, async () => undefined);
+      assert.ok(frame.split("\n").includes(`Last applied snapshot: ${expected}`), frame);
+      assert.doesNotMatch(frame, /\[0m|\[31m/u);
+      assert.equal((await readStateForConfig(config)).lastAppliedSnapshot, snapshotId);
+    });
+  });
+}
+
 test("Sync setups list and detail expose current marker, Make current, edit, remove, and Back", async () => {
   await withSettings(async () => {
     const titles: string[] = [];
@@ -137,27 +168,6 @@ test("Storage connections list and detail are symmetric and redact credentials",
     assert.match(detail, /remove the listed sync setups first/u);
     assert.doesNotMatch(detail, /edit or remove/u);
     assert.doesNotMatch(detail, /access|secret/u);
-  });
-});
-
-test("main exposes Diagnostics directly and preserves the doctor route", async () => {
-  await withSettings(async () => {
-    const choices = ["Diagnostics", undefined];
-    const frames: string[] = [];
-    const routes: string[] = [];
-    const { ctx } = createMockContext({
-      hasUI: true,
-      mode: "rpc",
-      select: async (title: string) => {
-        frames.push(title);
-        return choices.shift();
-      },
-    });
-    await showSyncManager(ctx, async (route) => {
-      routes.push(route);
-    });
-    assert.deepEqual(routes, ["doctor"]);
-    assert.match(frames.join("\n"), /Manage sync/u);
   });
 });
 

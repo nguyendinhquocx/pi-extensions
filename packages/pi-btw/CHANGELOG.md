@@ -1,5 +1,38 @@
 # @narumitw/pi-btw
 
+## 0.65.0
+
+### Minor Changes
+
+- bb17df4: Add optional minimize, maximize, and close controls to Kit floating frames. Use them in BTW to resize or dismiss the floating side thread without losing its draft when switching window sizes.
+
+### Patch Changes
+
+- Updated dependencies [bb17df4]
+  - @narumitw/pi-tui-kit@0.75.0
+
+## 0.64.3
+
+### Patch Changes
+
+- Updated dependencies [802416f]
+  - @narumitw/pi-tui-kit@0.74.0
+
+## 0.64.2
+
+### Patch Changes
+
+- Updated dependencies [3cbbbc5]
+  - @narumitw/pi-tui-kit@0.73.0
+
+## 0.64.1
+
+### Patch Changes
+
+- 1d22c5f: Share a movable, resizable floating frame between BTW and Plan Mode. Plan Mode adds an optional live, read-only Floating Plan pane that leaves focus in the main editor until explicitly activated. BTW keeps its existing floating behavior.
+- Updated dependencies [1d22c5f]
+  - @narumitw/pi-tui-kit@0.72.0
+
 ## 0.64.0
 
 ### Minor Changes

@@ -1,5 +1,29 @@
 # @narumitw/pi-tui-kit
 
+## 0.75.0
+
+### Minor Changes
+
+- bb17df4: Add optional minimize, maximize, and close controls to Kit floating frames. Use them in BTW to resize or dismiss the floating side thread without losing its draft when switching window sizes.
+
+## 0.74.0
+
+### Minor Changes
+
+- 802416f: Show changed files in a searchable Pi Sync TUI list and load a read-only diff for the selected file. Use Kit's optional floating document review where it fits and the inline review on smaller terminals. The daemon bounds and isolates previews by client and keeps the existing RPC summary operation unchanged.
+
+## 0.73.0
+
+### Minor Changes
+
+- 3cbbbc5: Resize `FloatingFrame` from all four edges and corners in Pi fullscreen mode. Drag the title text to move the window and the top border to resize it. The existing bottom-right grip and keyboard resize API remain supported.
+
+## 0.72.0
+
+### Minor Changes
+
+- 1d22c5f: Share a movable, resizable floating frame between BTW and Plan Mode. Plan Mode adds an optional live, read-only Floating Plan pane that leaves focus in the main editor until explicitly activated. BTW keeps its existing floating behavior.
+
 ## 0.71.0
 
 ### Minor Changes

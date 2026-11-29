@@ -82,15 +82,15 @@ export class S3SyncBackend implements SyncBackend {
     return head;
   }
 
-  async readSnapshot(reference: string, signal?: AbortSignal): Promise<Snapshot> {
+  async readSnapshot(reference: string, signal?: AbortSignal, maxBytes?: number): Promise<Snapshot> {
     const expectedChecksum = this.checksums.get(reference) ?? (await this.resolveChecksum(reference, signal));
-    const object = await new S3Client(this.config, signal).getBuffer(snapshotKey(this.config, reference));
+    const object = await new S3Client(this.config, signal).getBuffer(snapshotKey(this.config, reference), maxBytes);
     throwIfAborted(signal);
     if (!object.value) throw new Error(`Snapshot not found: ${reference}`);
     if (expectedChecksum && sha256(object.value) !== expectedChecksum) {
       throw new Error("Remote snapshot checksum mismatch.");
     }
-    const snapshot = await decodeSnapshot(object.value, { signal });
+    const snapshot = await decodeSnapshot(object.value, { signal, maxOutputLength: maxBytes });
     if (snapshot.id !== reference || snapshot.profile !== this.config.destination.namespace) {
       throw new Error("Remote snapshot identity mismatch.");
     }
@@ -199,7 +199,7 @@ export class S3SyncBackend implements SyncBackend {
     }
     if (!samePointer(verifiedPointer, pointer)) {
       throw new SyncBackendConflictError(
-        "Remote latest changed immediately after push. Run /sync status before continuing.",
+        "Remote latest changed immediately after push. Review changes with /sync diff before continuing.",
         {
           phase: "after-commit",
           currentHead: remoteHead(verifiedPointer, this.identity, verifiedObject.etag),
@@ -296,7 +296,7 @@ export class S3SyncBackend implements SyncBackend {
       await this.updateHistory(client, pointer);
       return undefined;
     } catch (error) {
-      return `Remote snapshot is active, but history could not be updated: ${errorMessage(error)}. Run /sync doctor before relying on history.`;
+      return `Remote snapshot is active, but history could not be updated: ${errorMessage(error)}. History may not list this publication. Use /sync diff to review the active snapshot before transferring again.`;
     }
   }
 

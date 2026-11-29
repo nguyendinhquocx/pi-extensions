@@ -1,6 +1,6 @@
 {
   "name": "@narumitw/pi-stamp",
-  "version": "0.54.3",
+  "version": "0.54.7",
   "description": "Pi extension for transcript timestamps, assistant metadata, and tool timing.",
   "type": "module",
   "license": "MIT",
@@ -43,7 +43,7 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@earendil-works/pi-tui": "1.6.0",
-    "@types/node": "26.6.6",
+    "@types/node": "26.6.10",
     "esbuild": "0.28.2",
     "typescript": "7.0.2"
   },
@@ -53,6 +53,6 @@
     "directory": "packages/pi-stamp"
   },
   "dependencies": {
-    "@narumitw/pi-tui-kit": "^0.71.0"
+    "@narumitw/pi-tui-kit": "^0.75.0"
   }
 }

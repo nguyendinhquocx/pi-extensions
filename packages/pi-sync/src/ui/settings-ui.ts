@@ -283,7 +283,7 @@ export async function showSyncSettings(
             id: "skipSecretScan",
             label: "Skip secret scan",
             description:
-              "All setups on this device: skip possible-secret checks on subsequent pushes, including automatic pushes. Other safety checks remain. Diagnostics still scans.",
+              "All setups on this device: skip possible-secret checks on subsequent pushes, including automatic pushes. Other push safety checks remain.",
             currentValue: state.skipSecretScan ? "On" : "Off",
             values: ["On", "Off"],
             action: "skip-secret-scan",
@@ -300,8 +300,7 @@ export async function showSyncSettings(
           {
             id: "debug",
             label: "Debug mode",
-            description:
-              "Write startup timings and sync events to the local pi-sync.log. Pi applies this at the next session start; the daemon applies it at its next settings check.",
+            description: "Next session: log to pi-sync.log and let the model recheck remote storage without asking.",
             currentValue: state.debug ? "On" : "Off",
             values: ["On", "Off"],
             action: "debug",

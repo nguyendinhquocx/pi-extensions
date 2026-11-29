@@ -334,6 +334,7 @@ const result = await runDocumentReview(ctx, {
   title: "Review generated configuration",
   content: generatedDocument,
   format: { kind: "diff", filePath: "settings.json" },
+  presentation: "floating", // Optional. Omit for the default inline view.
   viewportSize: "adaptive",
   enableSearch: true,
   confirmation: { label: "Apply" },
@@ -348,12 +349,18 @@ The API uses the same text, code, diff, and Markdown formatter as declarative `r
 Before opening a TUI Markdown review with an enabled top-level Mermaid fence, it awaits Kit's lazy renderer preparation and revalidates the owner signal and generation.
 Mermaid preparation remains internal; callers receive no renderer or component factory.
 
-TUI Escape and Ctrl+C return typed `cancelled` results with Back and Close reasons.
+Set `presentation: "floating"` to open the same review in a centered `FloatingFrame` in TUI mode. The window takes keyboard focus without replacing the editor. In fullscreen, drag the title to move the window or drag its edges to resize it. In regular mode, review with the keyboard; Pi does not route mouse events there. The open window adapts to terminal resize without remounting or clearing a search query. A terminal smaller than 24 columns or 5 rows at opening uses the inline view instead.
+
+The opt-in review accepts viewport keys while focused, including in the inline fallback. Native fullscreen transcript-search activation runs before both presentations. If it conflicts with Ctrl+C, Kit refuses to mount and returns `error`. Change the native search binding or exit fullscreen to open the review.
+
+**Admission exception:** Pi Sync is the only production consumer of `presentation: "floating"`. This is a narrow exception to Kit's default two-consumer rule. The option changes where `runDocumentReview()` displays the document; it keeps the same renderer, typed results, and cancellation and cleanup contract. A Sync-owned wrapper would duplicate those controls or need access to private Kit components. The exception does not admit a separate `DiffViewer` or a general overlay lifecycle API.
+
+The configured cancel key (Escape by default) and Ctrl+C return typed `cancelled` results with Back and Close reasons, respectively. In active search, the configured search-close key closes only search; Ctrl+C still closes the review. `hint: "close"` also maps the ordinary cancel action to Close. Keyboard input belongs to the focused overlay; closing or aborting the review does not dismiss any other overlay.
 When `confirmation` is omitted, no action can confirm the document; optional Copy stays in the same view.
-RPC uses the authoritative sanitized document pages, optional confirmation, and signal-aware `select()` dialogs; TUI-only search is ignored.
+RPC uses the authoritative sanitized document pages, optional confirmation, and signal-aware `select()` dialogs; TUI-only search and `presentation` are ignored.
 Print and JSON return `unsupported`.
 Owner abort, stale ownership, external disposal, invalid options, and failures remain distinct `stale` or `error` results.
-The caller owns every confirmed side effect and must revalidate domain state before applying it.
+The caller must abort the owner signal on session replacement or shutdown and revalidate domain state before applying any confirmed side effect.
 
 ### Full-source document copy
 
@@ -1100,10 +1107,15 @@ Import `FloatingFrame` from `@narumitw/pi-tui-kit/floating-frame` (also availabl
 
 - Supply the live terminal size (or the part available to the overlay), initial bounds, minimum size, title, and theme callbacks. `bounds` returns the current terminal-relative rectangle; `viewport` gives the inner columns and rows. `body.render(viewport)` receives the inner size at render time. The frame clips and pads its body without modifying the returned lines.
 - Pass the original `frame.overlayOptions` to Pi’s overlay API: its geometry fields are live getters, so do not copy them into a snapshot. Use Pi’s `nonCapturing` option for a passive window. For `ctx.ui.custom()`, keep the owned handle for focus/visibility and close with `done()`. The frame does not start, stop, or close an overlay.
-- Translate the consumer’s active keys into `frame.move(dx, dy)` and `frame.resize(dx, dy)`; values are cell deltas. The frame bounds changes to the available area and requests a render. It forwards focused input to the body without choosing keys or interpreting cancellation.
-- Pi fullscreen mode can dispatch a title or bottom-right drag. A drag captures the pointer sequence but does not request keyboard focus unless `focusOnDrag` is set. Body mouse events use coordinates relative to the frame’s interior. If the body handles a press, its drag and release can arrive outside the interior and have negative or out-of-range coordinates. Pi regular mode leaves mouse handling to the terminal, so interactive consumers need a keyboard path.
+- Translate the consumer’s active keys into `frame.move(dx, dy)` and `frame.resize(dx, dy)`; values are cell deltas. `resize()` moves the right and bottom edges, keeping the top-left corner fixed. The frame bounds changes to the available area and requests a render. It forwards focused input to the visible body without choosing keys or interpreting cancellation.
+- In Pi fullscreen mode, left-drag any edge or corner to resize the normal window while keeping the opposite edge or corner fixed. On the top row, drag the title text to move and the horizontal border to resize. The `◢` grip also resizes both dimensions.
+- A drag captures the pointer sequence but does not request keyboard focus unless `focusOnDrag` is set. Body mouse events use coordinates relative to the frame’s interior. If the body handles a press, its drag and release can arrive outside the interior and have negative or out-of-range coordinates. Pi regular mode leaves mouse handling to the terminal, so interactive consumers need a keyboard path.
 
-BTW uses the frame in a modal composer and Plan Mode uses it for a passive read-only preview. Each owns its visibility, focus transitions, and data lifecycle. After building all three packages, run `node test/floating-frame-artifact-smoke.mjs` from the repository root to verify the installed export and both generated floating paths in an isolated test terminal.
+Pass `controls: { close }` to add minimize, maximize, and close buttons to the title row. The frame calls `close()` on a completed click and leaves overlay cleanup to the caller. Use `controls.styleButton(text)` to style the icons and `controls.enabled(action)` to disable `"minimize"` or `"maximize"` when the consumer cannot offer an input path. Narrow frames give the close button first use of the available cells. With controls enabled, `title(columns)` receives the space left for the title after the buttons.
+
+Use `frame.toggleMinimized()` and `frame.toggleMaximized()` for consumer-owned keyboard shortcuts. Read `frame.mode` to adjust hints for `"normal"`, `"minimized"`, or `"maximized"`. The minimized bar stays at the bottom, retains overlay focus, and gives the hidden body no render or input and a zero-sized viewport. Restore returns to the previous mode without remounting the body. Maximizing fills the available area and preserves the normal window's rectangle for restoration, clamped to the current terminal size. Moving and resizing are limited to normal mode.
+
+BTW and the Kit Showcase use the controls; Plan Mode uses the frame without them for a passive read-only preview. Each consumer owns its visibility and data lifecycle. After building all three packages, run `node test/floating-frame-artifact-smoke.mjs` from the repository root to verify the installed export and both generated floating paths in an isolated test terminal.
 
 ### Fullscreen terminal handoff
 
