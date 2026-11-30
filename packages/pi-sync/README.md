@@ -48,6 +48,8 @@ Pi loads `dist/index.ts` from the package directory, so build Kit and complete t
 
 Extensions run with Pi's permissions, so install only packages from sources you trust.
 
+Once Pi Sync finishes starting, it protects the open session file even if sync is not configured or the daemon is not yet running. Pull and rollback do not overwrite that file, even with `--force`. Close or upgrade older Pi sessions on the same agent directory before a transfer; older versions do not publish this protection. See [write coordination](./docs/daemon-migration.md#write-coordination-and-disconnection).
+
 Update Pi Sync to get a newer bundled daemon; updating the standalone package does not change this copy. Revoke retained unattended permission before updating, then start Pi or use `/reload`. An older daemon that supports guarded upgrades is replaced only when no sync work is active. If the update is deferred, wait for the work to finish and use `/reload` again. Older builds without this check require a one-time [manual restart](./docs/daemon-migration.md#ownership-and-upgrade). `/sync daemon status` compares the running and expected builds without starting or replacing a daemon.
 
 Use a Pi runtime that satisfies this package’s declared peer floor. Installing an extension dependency does not upgrade a separately installed Pi runtime. The declared Kit floor supplies exact scrolling/paginated review and configured-keybinding support.
@@ -191,7 +193,7 @@ Turn on **/sync → Settings → Debug mode**, or set the top-level `"debug": tr
 
 Both processes append startup timings and selected check and transfer outcomes to the private, local-only `<getAgentDir()>/pi-sync.log` (normally `~/.pi/agent/pi-sync.log`). It uses one JSON record per line; filter by `source` (`pi-sync` or `pi-sync-daemon`). Records omit raw errors, credentials, file contents, and model data. Turning Debug mode Off does not remove the file, and nothing rotates it automatically.
 
-Timing reports still appear in the TUI transcript or as RPC notifications without entering model context. The Pi client does not write debug records in print or JSON mode. The daemon's separate operational `lifecycle.log` is unchanged. See the [Debug mode reference](./skills/configure-pi-sync/references/configuration.md#debug-mode) for safe cleanup, older snapshots, and timing details.
+Timing reports still appear in the TUI transcript or as RPC notifications without entering model context. The Pi client does not write debug records in print or JSON mode. The daemon's separate operational `pi-sync-lifecycle.log` is independent of Debug mode. See the [Debug mode reference](./skills/configure-pi-sync/references/configuration.md#debug-mode) for safe cleanup, older snapshots, and timing details.
 
 ### Background startup checks
 

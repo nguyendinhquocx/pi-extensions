@@ -1,5 +1,17 @@
 # @narumitw/pi-sync-daemon
 
+## 0.16.2
+
+### Patch Changes
+
+- 75838c3: Protect the open session of a Pi that starts before sync is configured or before the daemon runs. The daemon checks these private registrations before local writes, including forced pulls and recovery. Both the Pi Sync client and the running daemon must include this change.
+
+## 0.16.1
+
+### Patch Changes
+
+- d114af2: Rename the daemon's operational log to `pi-sync-lifecycle.log` so its owner is clear. `status` still reports `lifecycle.log` for older owners, and existing logs are left untouched.
+
 ## 0.16.0
 
 ### Minor Changes
