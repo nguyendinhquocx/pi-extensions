@@ -156,6 +156,19 @@ test("saves the button position independently without closing the menu", async (
   await expect(menu.result).resolves.toBe(false);
 });
 
+test("omits the retired button style while retaining position controls with remapped keys", async () => {
+  const menu = await openMenu({}, { "tui.select.down": "j", "tui.select.confirm": "f2" });
+  expect(text(menu.component.render(100))).not.toContain("Copy Button Style");
+  menu.send("j", "j", "j", "j");
+  expect(text(menu.component.render(100))).toMatch(/Copy Button Position +Left/u);
+  menu.send("\x1bOQ");
+  await menu.component.waitForPending?.();
+  expect(menu.saveCodeBlockCopyButtonPosition).toHaveBeenCalledExactlyOnceWith("right", expect.any(AbortSignal));
+  expect(text(menu.component.render(100))).toMatch(/Copy Button Position +Right/u);
+  menu.send(HARD_CANCEL);
+  await expect(menu.result).resolves.toBe(false);
+});
+
 test("renders a bounded callback-themed frame and separates saved and active settings", async () => {
   const menu = await openMenu({ active: { enabled: false, text: "Older" } });
   const frame = menu.component.render(60);

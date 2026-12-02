@@ -46,7 +46,13 @@ export async function startInlineSession(
     widget = typeof content === "function" ? content(tui, previewTheme) : undefined;
   });
   const settings = vi.mocked(showInlineSettings).mockReset().mockResolvedValue(false);
-  const ctx = { cwd, mode: "tui", sessionManager: {}, ui: { setWidget } } as unknown as ExtensionCommandContext;
+  const ctx = {
+    cwd,
+    mode: "tui",
+    hasUI: true,
+    sessionManager: {},
+    ui: { setWidget },
+  } as unknown as ExtensionCommandContext;
   const startWidget = (mode: ExtensionContext["mode"] = "tui") =>
     start({ type: "session_start", reason: "startup" }, { ...ctx, mode });
   await startWidget();
@@ -72,8 +78,13 @@ export async function startInlineSession(
       });
       return commands.get("inline")?.handler("", ctx);
     },
-    render(markdown: string, messageType: MarkdownTransformContext["messageType"] = "user") {
-      return transform(markdown, { messageType, isStreaming: false, availableWidth: 80 });
+    render(
+      markdown: string,
+      messageType: MarkdownTransformContext["messageType"] = "user",
+      availableWidth = 80,
+      isStreaming = false,
+    ) {
+      return transform(markdown, { messageType, isStreaming, availableWidth });
     },
     async promptSections(mode: ExtensionContext["mode"] = "tui") {
       const systemPromptOptions: BeforeAgentStartEvent["systemPromptOptions"] = {

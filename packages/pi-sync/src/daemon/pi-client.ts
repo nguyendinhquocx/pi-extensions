@@ -23,7 +23,7 @@ import {
   requestDaemon,
   waitForDaemonExit,
 } from "@narumitw/pi-sync-daemon";
-import { appendDebugEvent, type DebugEvent } from "@narumitw/pi-sync-daemon/engine/debug-log";
+import type { DebugEvent } from "@narumitw/pi-sync-daemon/engine/debug-log";
 import { type ConfigAuthority, configureEngineHost } from "@narumitw/pi-sync-daemon/engine/host";
 import {
   type LocalConfigDocument,
@@ -43,11 +43,14 @@ import {
 } from "../ui/sync-status.js";
 import { safeTerminalText } from "../ui/terminal-text.js";
 import { PiApplyGate } from "./apply-gate.js";
-import { observeDebugJob } from "./client-debug.js";
+import type { observeDebugJob } from "./client-debug.js";
 import { type DirectionalCheckpoint, isForegroundDirection, runDirectionalRecovery } from "./directional-recovery.js";
 import { createQueueReleaseUI, type QueueReleaseEvent } from "./queue-release-ui.js";
 import { quarantineClient, recoverDetachedClients } from "./recovery.js";
 import { requestStartupBootstrap } from "./startup-bootstrap-client.js";
+
+export const PI_SYNC_BINDING_UNAVAILABLE =
+  "Pi Sync session binding is unavailable. Use /reload to reattach, then check /sync daemon status before retrying.";
 
 const PROTECTION_ONLY_GUIDANCE =
   "This session is only protecting its files on an incompatible Pi Sync daemon. Stop it safely, then use /reload with the matching build.";
@@ -161,13 +164,12 @@ export function installPiDaemonHost() {
   });
 }
 export function bindPiDaemonClient(ctx: ExtensionContext, signal: AbortSignal, publish?: StartupTimingPublisher) {
-  const client = new PiDaemonClient(ctx, signal, publish);
-  clients.set(ctx.sessionManager, client);
-  return client;
+  return PiDaemonClient.bind(ctx, signal, publish);
 }
 export function piDaemonClient(ctx: ExtensionContext) {
-  const client = clients.get(ctx.sessionManager);
-  if (!client) throw new Error("The Pi synchronization client is not attached to this session.");
+  const manager = ctx.sessionManager;
+  const client = scope.getStore()?.client ?? clients.get(manager);
+  if (!client?.isFor(manager)) throw new Error(PI_SYNC_BINDING_UNAVAILABLE);
   client.validate();
   return client;
 }
@@ -175,8 +177,10 @@ export function withPiDaemonClient<Context extends ExtensionContext, T>(
   ctx: Context,
   action: (owned: Context) => Promise<T>,
   reload?: AbortController,
+  client?: PiDaemonClient,
 ) {
-  const owner = { client: piDaemonClient(ctx), reload };
+  client?.validate();
+  const owner = { client: client ?? piDaemonClient(ctx), reload };
   // TUI input arrives from Pi's event loop, outside the command's async call tree.
   // Bind public component methods so later menu actions retain this exact owner,
   // never a replacement session selected through a global fallback.
@@ -285,6 +289,7 @@ export class PiDaemonClient {
   private initialized = false;
   private startupDebug = false;
   private debug = false;
+  private diagnostics?: typeof import("./client-debug.js");
   private participantIdentity = { id: randomUUID(), generation: randomUUID() };
   get id() {
     return this.participantIdentity.id;
@@ -298,11 +303,15 @@ export class PiDaemonClient {
   private readonly rawRoot: string;
   private readonly gate: PiApplyGate;
   private readonly manager: ExtensionContext["sessionManager"];
+  private readonly replacement = new AbortController();
+  readonly signal: AbortSignal;
   constructor(
     private readonly ctx: ExtensionContext,
-    private readonly signal: AbortSignal,
+    signal: AbortSignal,
     private readonly publish?: StartupTimingPublisher,
+    private readonly shutdownOwner?: PiDaemonClient,
   ) {
+    this.signal = AbortSignal.any([signal, this.replacementSignal]);
     this.uiContext = ctx;
     this.manager = ctx.sessionManager;
     this.rawRoot = getAgentDir();
@@ -312,10 +321,34 @@ export class PiDaemonClient {
     this.gate = new PiApplyGate(() => this.validate());
     this.signal.addEventListener("abort", this.stopReleaseUI, { once: true });
   }
+  static bind(ctx: ExtensionContext, signal: AbortSignal, publish?: StartupTimingPublisher) {
+    const client = new PiDaemonClient(ctx, signal, publish);
+    const previous = clients.get(client.manager);
+    clients.set(client.manager, client);
+    previous?.replacement.abort(new DOMException("Synchronization session was replaced.", "AbortError"));
+    return client;
+  }
+  get replacementSignal(): AbortSignal {
+    return this.shutdownOwner?.replacementSignal ?? this.replacement.signal;
+  }
+  isFor(manager: ExtensionContext["sessionManager"]) {
+    return this.manager === manager;
+  }
+  ownsBinding() {
+    return clients.get(this.manager) === (this.shutdownOwner ?? this);
+  }
+  isCurrent() {
+    return !this.signal.aborted && !this.disposed && !this.closing && this.ownsBinding();
+  }
+  createShutdownClient(ctx: ExtensionContext, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (!this.ownsBinding() || this.closing || !this.isFor(ctx.sessionManager))
+      throw new Error(PI_SYNC_BINDING_UNAVAILABLE);
+    return new PiDaemonClient(ctx, signal, this.publish, this);
+  }
   validate() {
     this.signal.throwIfAborted();
-    if (this.disposed || this.closing || clients.get(this.manager) !== this)
-      throw new Error("Synchronization session was replaced.");
+    if (!this.isCurrent()) throw new Error("Synchronization session was replaced.");
     // Public context access verifies the SDK runner is still active after awaits.
     this.ctx.isIdle();
     if (getAgentDir() !== this.rawRoot || canonicalPath(path.resolve(this.rawRoot)) !== this.root)
@@ -329,14 +362,18 @@ export class PiDaemonClient {
     if (!this.debug || !this.ownsContactUI() || this.pendingReload)
       throw new Error("Pi Sync debug is not available in this session.");
   }
-  setDebugPreference(debug: boolean) {
+  async setDebugPreference(debug: boolean) {
     this.debug = debug && this.ctx.hasUI && (this.ctx.mode === "tui" || this.ctx.mode === "rpc");
+    if (!this.debug || this.diagnostics) return;
+    const diagnostics = await import("./client-debug.js").catch(() => undefined);
+    this.validate();
+    if (this.debug) this.diagnostics = diagnostics;
   }
   recordDebug(event: DebugEvent) {
-    if (!this.debug || this.protectionOnly || this.pendingReload || !this.ownsContactUI()) return;
+    if (!this.debug || !this.diagnostics || this.protectionOnly || this.pendingReload || !this.ownsContactUI()) return;
     try {
       this.validate();
-      appendDebugEvent(this.root, "pi-sync", event);
+      this.diagnostics.appendDebugEvent(this.root, "pi-sync", event);
     } catch {}
   }
   private modelBinding(): ClientFacts["model"] {
@@ -540,7 +577,7 @@ export class PiDaemonClient {
               : undefined,
           event: (event) => {
             if (event.kind === "commit") return;
-            if (this.signal.aborted || this.disposed || this.closing || clients.get(this.manager) !== this) return;
+            if (!this.isCurrent()) return;
             const payload = event.payload as {
               message?: string;
               level?: "info" | "warning" | "error";
@@ -595,7 +632,7 @@ export class PiDaemonClient {
         }
         this.validate();
         await recoverDetachedClients(daemon);
-        if (this.signal.aborted || this.disposed || this.closing) {
+        if (!this.isCurrent()) {
           await connection.dispose();
           this.validate();
         }
@@ -638,12 +675,10 @@ export class PiDaemonClient {
     return connection;
   }
   private ownsContactUI() {
-    return (
-      !this.signal.aborted && !this.disposed && !this.closing && !this.paused && clients.get(this.manager) === this
-    );
+    return this.isCurrent() && !this.paused;
   }
   private releaseContext(cleanup = false) {
-    if (clients.get(this.manager) !== this) return;
+    if (!this.ownsBinding()) return;
     if (!cleanup && (!this.releaseUIEnabled || !this.ownsContactUI() || this.busy.has("shutdown"))) return;
     try {
       this.ctx.isIdle(); // Also verifies the SDK context has not been retired.
@@ -851,7 +886,9 @@ export class PiDaemonClient {
     onCommit?: () => void,
     reload?: AbortController,
   ) {
-    const diagnostics = this.debug ? observeDebugJob(operation, (event) => this.recordDebug(event)) : undefined;
+    const diagnostics = this.debug
+      ? this.diagnostics?.observeDebugJob(operation, (event) => this.recordDebug(event))
+      : undefined;
     const result = this.work
       .then(() => this.runCurrent(operation, payload, signal, ctx, onCommit, reload, diagnostics))
       .catch((error: unknown) => {
@@ -1077,8 +1114,9 @@ export class PiDaemonClient {
   }
   async markReady(debug: boolean) {
     this.validate();
+    await this.setDebugPreference(debug);
+    this.validate();
     this.startupDebug = debug;
-    this.setDebugPreference(debug);
     this.initialized = true;
     await this.update();
     this.validate();

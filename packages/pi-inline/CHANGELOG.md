@@ -1,5 +1,27 @@
 # @narumitw/pi-inline
 
+## 0.9.0
+
+### Minor Changes
+
+- e1e4812: Click the leading file or image icon to copy the Markdown destination of a file link or linked badge in fullscreen. The label or badge still opens the link and supports previews. Code block copy buttons keep 📋. Text buttons and the Copy Button Style setting are removed; a saved `copyButtonStyle` value is ignored.
+
+### Patch Changes
+
+- ccc9f57: Use the clipboard emoji (📋) for file path and code block copy buttons in fullscreen mode. Text labels are unchanged.
+
+## 0.8.1
+
+### Patch Changes
+
+- 6197738: Reduce startup time by loading the settings UI on the first `/inline` command and shipping a generated Pi runtime. Build Inline before loading its package directory from a local checkout; the source entry remains available for development.
+
+## 0.8.0
+
+### Minor Changes
+
+- 2f00d6a: Add copy buttons next to styled local Markdown file links. Use icons without a background by default, with a Text option in `/inline` for both file paths and code blocks.
+
 ## 0.7.5
 
 ### Patch Changes

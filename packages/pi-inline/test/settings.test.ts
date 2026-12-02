@@ -26,7 +26,11 @@ let agentDir: string;
 let settingsFile: string;
 let settings: typeof import("../src/settings.js");
 const defaults = { enabled: true, text: INLINE_FORMATTING_PROMPT };
-const defaultSnapshot = { prompt: defaults, codeBlockCopyMode: "button", codeBlockCopyButtonPosition: "left" };
+const defaultSnapshot = {
+  prompt: defaults,
+  codeBlockCopyMode: "button",
+  codeBlockCopyButtonPosition: "left",
+};
 const blockedSnapshot = { ...defaultSnapshot, codeBlockCopyMode: "off", saveBlocked: true };
 const signal = new AbortController().signal;
 const disable = { key: "promptHintEnabled", value: false } as const;
@@ -351,6 +355,25 @@ test("rejects an invalid requested copy button position before accessing the fil
   );
   expect(lstat).not.toHaveBeenCalled();
 });
+
+test.for(["text", "icon", { unexpected: true }])(
+  "ignores and preserves a retired copy button style (%j)",
+  async (style) => {
+    const source = await setDocument({ copyButtonStyle: style, future: "keep" });
+    await expect(settings.loadPromptSettings(signal)).resolves.toEqual(defaultSnapshot);
+    await expectIntact(source);
+    await expect(settings.saveCodeBlockCopyButtonPosition("left", "right", signal)).resolves.toBe(true);
+    await expect(settings.loadPromptSettings(signal)).resolves.toEqual({
+      ...defaultSnapshot,
+      codeBlockCopyButtonPosition: "right",
+    });
+    expect(JSON.parse(await readFile(settingsFile, "utf8"))).toEqual({
+      copyButtonStyle: style,
+      future: "keep",
+      codeBlockCopyButtonPosition: "right",
+    });
+  },
+);
 
 test("orders rapid reads and field updates through a directory alias and rejects stale edits", async () => {
   const actualAgentDir = join(base, "agent-target");

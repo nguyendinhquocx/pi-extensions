@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import {
   copyToClipboard,
   type ExtensionAPI,
@@ -6,7 +7,6 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
-import { createCodeBlockCopy } from "./code-block-copy.js";
 import { createLinkMarker } from "./external-link-marker.js";
 import { createHoverPreview } from "./hover-preview.js";
 import { renderInlineMarkup } from "./inline-markup.js";
@@ -20,10 +20,22 @@ import {
   saveCodeBlockCopyMode,
   savePromptHint,
 } from "./settings.js";
-import { showInlineSettings } from "./settings-menu.js";
+import { createTranscriptCopy } from "./transcript-copy.js";
 import { createWikilinks } from "./wikilinks.js";
 
 const WIDGET_KEY = "pi-inline-markup.preview";
+
+type SettingsMenu = typeof import("./settings-menu.js");
+
+async function waitForMenu(load: () => Promise<SettingsMenu>, signal: AbortSignal): Promise<SettingsMenu | undefined> {
+  const aborted = Promise.withResolvers<undefined>();
+  const listener = addAbortListener(signal, () => aborted.resolve(undefined));
+  try {
+    return await Promise.race([load(), aborted.promise]);
+  } finally {
+    listener[Symbol.dispose]();
+  }
+}
 
 interface Session {
   cwd: string;
@@ -31,7 +43,7 @@ interface Session {
   tui: TUI;
   owner: ExtensionContext["sessionManager"];
   marker: ReturnType<typeof createLinkMarker>;
-  copy: ReturnType<typeof createCodeBlockCopy>;
+  copy: ReturnType<typeof createTranscriptCopy>;
   codeBlockCopyMode: CodeBlockCopyMode;
   codeBlockCopyButtonPosition: CodeBlockCopyButtonPosition;
   clearWidget(): void;
@@ -57,7 +69,10 @@ function setWikilinks(session: Session, enabled: boolean): void {
   session.tui.requestRender();
 }
 
-export function inlineMarkupExtension(pi: ExtensionAPI): void {
+export function inlineMarkupExtension(
+  pi: ExtensionAPI,
+  loadSettingsMenu: () => Promise<SettingsMenu> = () => import("./settings-menu.js"),
+): void {
   let session: Session | undefined;
   const writes = new Set<Promise<boolean>>();
 
@@ -72,10 +87,13 @@ export function inlineMarkupExtension(pi: ExtensionAPI): void {
       ui.setWidget(
         WIDGET_KEY,
         (tui, theme) => {
-          const copy = createCodeBlockCopy(tui, theme, indent, copyToClipboard, (success) => {
-            if (hasUI && session === current) {
-              ui.notify(success ? "Code copied" : "Could not copy the code block.", success ? "info" : "error");
-            }
+          const copy = createTranscriptCopy(tui, theme, indent, copyToClipboard, (success, kind) => {
+            if (!hasUI || session !== current) return;
+            const [copied, failed] =
+              kind === "code"
+                ? ["Code copied", "Could not copy the code block."]
+                : ["File path copied", "Could not copy the file path."];
+            ui.notify(success ? copied : failed, success ? "info" : "error");
           });
           const preview = createHoverPreview(tui, theme, cwd, (href) => current.wiki?.findPreview(href), marker, copy);
           const current: Session = {
@@ -136,7 +154,7 @@ export function inlineMarkupExtension(pi: ExtensionAPI): void {
 
   async function handler(args: string, ctx: ExtensionCommandContext): Promise<void> {
     if (args.trim()) throw new Error("Usage: /inline (no arguments)");
-    if (ctx.mode !== "tui") throw new Error("/inline is available only in the terminal UI.");
+    if (ctx.mode !== "tui" || !ctx.hasUI) throw new Error("/inline is available only in the terminal UI.");
     const current = session;
     const active = current?.prompt;
     if (!current || !active || current.owner !== ctx.sessionManager || current.menu) return;
@@ -157,11 +175,19 @@ export function inlineMarkupExtension(pi: ExtensionAPI): void {
       }
     }
     try {
+      let loaded: SettingsMenu | undefined;
+      try {
+        loaded = await waitForMenu(loadSettingsMenu, menu.signal);
+      } catch {
+        if (live()) throw new Error("Could not load Inline settings. Try /inline again or restart Pi.");
+        return;
+      }
+      if (!loaded || !live()) return;
       const saved = await loadPromptSettings(menu.signal);
       if (!live()) return;
       let savedCopyMode = saved.codeBlockCopyMode;
       let savedButtonPosition = saved.codeBlockCopyButtonPosition;
-      const changed = await showInlineSettings(ctx, {
+      const changed = await loaded.showInlineSettings(ctx, {
         signal: menu.signal,
         wikilinks: Boolean(current.wiki),
         setWikilinks: (enabled) => {
@@ -237,7 +263,9 @@ export function inlineMarkupExtension(pi: ExtensionAPI): void {
     const { messageType } = context;
     if (!session || (messageType !== "user" && messageType !== "assistant")) return markdown;
     const { cwd, theme, wiki, marker, copy } = session;
-    const decorated = renderInlineMarkup(markdown, cwd, theme, messageType === "user", wiki, marker);
+    const decorated = renderInlineMarkup(markdown, cwd, theme, messageType === "user", wiki, marker, (href, icon) =>
+      copy.renderPathButton(href, icon, context),
+    );
     return copy.transform(decorated, context);
   });
 }

@@ -91,7 +91,7 @@ export async function showInlineSettings(
 
       function saveCopySetting(save: () => Promise<boolean>, apply: () => void) {
         if (signal.aborted || pending || options.saveBlocked) return;
-        saving = "Saving code block copy…";
+        saving = "Saving copy settings…";
         pending = Promise.resolve().then(async () => {
           try {
             if (signal.aborted || !(await save()) || signal.aborted) return;
@@ -99,7 +99,7 @@ export async function showInlineSettings(
           } catch (error) {
             if (signal.aborted) return;
             const detail = error instanceof Error ? sanitizeTerminalDocument(error.message).replace(/\n/gu, " ") : "";
-            ctx.ui.notify(detail || "Could not save the code block copy setting.", "error");
+            ctx.ui.notify(detail || "Could not save the copy setting.", "error");
           } finally {
             pending = undefined;
             saving = undefined;
@@ -164,7 +164,7 @@ export async function showInlineSettings(
           values: options.saveBlocked
             ? undefined
             : CODE_BLOCK_COPY_BUTTON_POSITIONS.map((position) => POSITION_LABELS[position]),
-          description: "Align the button when Copy button mode is selected.",
+          description: "Align the button below code blocks.",
         },
       ];
       const list = new SettingsList(

@@ -34,7 +34,9 @@ export async function startSession(
     client.validate();
     throwIfAborted(signal);
     const debug = settings?.debug ?? false;
-    client.setDebugPreference(debug);
+    await client.setDebugPreference(debug);
+    client.validate();
+    throwIfAborted(signal);
     configureSyncStatus(ctx, settings?.showStatus ?? true);
     const { stateDirectoryMigrationNotice } = await import("../state/state-directory.js");
     client.validate();
@@ -102,8 +104,8 @@ export async function startSession(
   return { debug: result.debug, config: result.config };
 }
 export async function autoPushSessions(ctx: ExtensionContext, signal: AbortSignal, _loaders: SyncLoaders) {
+  const client = piDaemonClient(ctx);
   try {
-    const client = piDaemonClient(ctx);
     const eligible = (config: AnySyncConfig) => config.automatic && syncSessionsSelected(config);
     if (!(await client.configured((settings) => eligible(configFromSettings(settings))))) {
       client.recordDebug({ event: "job", operation: "shutdown", outcome: "skipped" });
@@ -123,7 +125,7 @@ export async function autoPushSessions(ctx: ExtensionContext, signal: AbortSigna
       signal,
     );
   } catch (error) {
-    if (signal.aborted || isMissingConfigError(error)) return;
+    if (signal.aborted || !client.isCurrent() || isMissingConfigError(error)) return;
     ctx.ui.notify(`pi-sync session push skipped: ${safeTerminalText(errorMessage(error))}`, "warning");
   }
 }

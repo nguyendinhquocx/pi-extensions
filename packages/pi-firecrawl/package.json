@@ -1,6 +1,6 @@
 {
   "name": "@narumitw/pi-firecrawl",
-  "version": "0.51.6",
+  "version": "0.52.0",
   "description": "Pi extension that exposes Firecrawl web scraping and crawling tools.",
   "type": "module",
   "license": "MIT",
@@ -33,11 +33,13 @@
     "prepack": "npm run build"
   },
   "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
   "devDependencies": {
+    "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
     "esbuild": "0.28.2",
     "typebox": "1.4.7",

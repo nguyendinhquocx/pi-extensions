@@ -1,6 +1,6 @@
 {
   "name": "@narumitw/pi-inline",
-  "version": "0.7.5",
+  "version": "0.9.0",
   "description": "Style inline badges and preview local file links in Pi's terminal UI.",
   "type": "module",
   "license": "MIT",
@@ -13,17 +13,19 @@
     "file-preview"
   ],
   "files": [
-    "src",
+    "dist",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "pi": {
     "extensions": [
-      "./src/index.ts"
+      "./dist/index.ts"
     ]
   },
   "scripts": {
+    "build": "node ./scripts/build-runtime.mjs",
+    "prepack": "npm run build",
     "check": "biome check . && npm run typecheck",
     "format": "biome check --write .",
     "typecheck": "tsc --noEmit"

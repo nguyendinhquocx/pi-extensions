@@ -1,5 +1,23 @@
 # @narumitw/pi-sync
 
+## 0.70.7
+
+### Patch Changes
+
+- 2b1738d: Ignore lifecycle events for a retired Pi Sync client, and guide `/sync` and Debug mode users to reattach with `/reload` when the session binding is unavailable. Keep shutdown work separate from the active client binding.
+
+## 0.70.6
+
+### Patch Changes
+
+- a71f120: Reduce cold Pi Sync startup work by loading client diagnostics only when enabled or used, and loading the sync state reader only when a check or command needs it. Session protection, daemon admission, and recovery still finish at the same readiness boundaries.
+
+## 0.70.5
+
+### Patch Changes
+
+- 6e50a48: Offer a read-only comparison or an explicitly confirmed Force pull or Force push when a directional transfer would discard destination changes, including on first sync. Make the initial source choices easier to find from the first-sync difference review.
+
 ## 0.70.4
 
 ### Patch Changes

@@ -1,5 +1,17 @@
 # @narumitw/pi-sync-daemon
 
+## 0.16.5
+
+### Patch Changes
+
+- a71f120: Load paged review, diagnostics, and recovery when requested instead of when importing the daemon client. Load launcher and status code only for their CLI routes. Keep the authenticated readiness checks and existing public API unchanged.
+
+## 0.16.4
+
+### Patch Changes
+
+- 6e50a48: Offer a read-only comparison or an explicitly confirmed Force pull or Force push when a directional transfer would discard destination changes, including on first sync. Make the initial source choices easier to find from the first-sync difference review.
+
 ## 0.16.3
 
 ### Patch Changes
