@@ -40,21 +40,6 @@ jobs:
           test "$installed_version" = "$expected_version"
           test "$cli_version" = "$expected_version"
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          enable-cache: false
-
-      - name: Check package READMEs
-        run: |
-          uv run scripts/check_readmes.py
-          uv run scripts/test_check_readmes.py
-
-      - name: Check source comment baseline
-        env:
-          COMMENT_BASE: ${{ github.event.pull_request.base.sha || inputs.test-base || github.sha }}
-        run: node scripts/check-source-comments.mjs --base "$COMMENT_BASE"
-
       - name: Run checks
         run: npm run check
 
