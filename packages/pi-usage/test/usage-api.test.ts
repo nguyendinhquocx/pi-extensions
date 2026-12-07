@@ -23,22 +23,19 @@ function context(id = "session-1") {
     baseUrl: "https://chatgpt.com",
     headers: { "X-Test": "initial" },
   };
+  const readRegistry = vi.fn(() => {
+    throw new Error("Built-in usage lookups must not read the model registry here.");
+  });
   const ctx = {
     sessionManager: { getSessionId: () => sessionId },
     model,
     ui: {},
-    modelRegistry: new Proxy(
-      {},
-      {
-        get: () => {
-          throw new Error("Auth must not be resolved here.");
-        },
-      },
-    ),
+    modelRegistry: new Proxy({}, { get: readRegistry }),
   } as unknown as ExtensionContext;
   return {
     ctx,
     model,
+    readRegistry,
     setSessionId: (value: string) => {
       sessionId = value;
     },
@@ -95,7 +92,13 @@ function harness(refresh: UsageApiCallbacks["refresh"] = async (_ctx, providerId
   const mock = createMockPi();
   const current = context();
   let policy = "policy-1";
-  const callbacks = { refresh: vi.fn(refresh), policyIdentity: vi.fn(() => policy) };
+  const targets = new Map<string, string>();
+  const callbacks = {
+    refresh: vi.fn(refresh),
+    policyIdentity: vi.fn(() => policy),
+    invalidateProvider: vi.fn(),
+    selectedTarget: (providerId: string) => targets.get(providerId),
+  };
   const api = registerUsageApi(mock.pi, callbacks);
   const notifications: UsageChangedV1[] = [];
   mock.eventBus.on("usage:changed:v1", (event) => {
@@ -126,6 +129,7 @@ function harness(refresh: UsageApiCallbacks["refresh"] = async (_ctx, providerId
     callbacks,
     api,
     notifications,
+    targets,
     request,
     start,
     setPolicy: (value: string) => {
@@ -315,33 +319,42 @@ describe("usage potential capabilities and conservative cache reads", () => {
     expect(Object.keys(expected)).toHaveLength(20);
   });
 
-  it.each(Object.entries(expected))(
-    "reports potential fields and misses cache without auth/network: %s",
-    async (providerId, fields) => {
-      const fetch = vi.spyOn(globalThis, "fetch");
-      const h = harness();
-      h.start();
-      expect(await h.request(CAPABILITIES, { providerId }).result).toEqual({
-        status: "ready",
-        providerId,
-        supported: true,
-        measurements: fields,
-        supportsRefresh: true,
-      });
-      expect(await h.request(QUERY, { providerId }).result).toEqual({
-        status: "unavailable",
-        providerId,
-        reason: "cache-miss",
-      });
-      expect(h.callbacks.refresh).not.toHaveBeenCalled();
-      expect(fetch).not.toHaveBeenCalled();
-      expect(h.entries).toEqual([]);
-      expect(h.tools).toEqual([]);
-      expect(h.sentMessages).toEqual([]);
-      expect(h.notifications).toEqual([]);
-      expect(vi.getTimerCount()).toBe(0);
-    },
-  );
+  it.each(
+    Object.keys(expected).flatMap(
+      (id) =>
+        [
+          [id, "explicit"],
+          [id, "current"],
+        ] as const,
+    ),
+  )("reports potential fields and misses cache without auth/network: %s (%s)", async (providerId, selection) => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network must not run here."));
+    const h = harness();
+    if (selection === "current") h.model.provider = providerId;
+    else h.ctx.model = undefined;
+    h.start();
+    const request = selection === "explicit" ? { providerId } : {};
+    expect(await h.request(CAPABILITIES, request).result).toEqual({
+      status: "ready",
+      providerId,
+      supported: true,
+      measurements: expected[providerId],
+      supportsRefresh: true,
+    });
+    expect(await h.request(QUERY, request).result).toMatchObject({
+      status: "unavailable",
+      providerId,
+      reason: "cache-miss",
+    });
+    expect(h.readRegistry).not.toHaveBeenCalled();
+    expect(h.callbacks.refresh).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(h.entries).toEqual([]);
+    expect(h.tools).toEqual([]);
+    expect(h.sentMessages).toEqual([]);
+    expect(h.notifications).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
   it("returns unknown capabilities and unsupported query, not a refresh", async () => {
     const h = harness();
@@ -686,6 +699,174 @@ describe("usage lifecycle and invalidation hints", () => {
     h.api.stop(h.ctx);
     h.api.changed("openai-codex", "updated");
     expect(h.notifications.at(-1)?.reason).toBe("invalidated");
+  });
+
+  it.each([CAPABILITIES, QUERY])(
+    "invalidates only an alias that loses its registered origin on %s",
+    async (channel) => {
+      const alias = "codex-alias";
+      const aliasBackend = deferred<UsageQueryResultV1>();
+      const unrelatedBackend = deferred<UsageQueryResultV1>();
+      const h = harness(async (_ctx, providerId) =>
+        providerId === alias ? aliasBackend.promise : unrelatedBackend.promise,
+      );
+      h.model.provider = alias;
+      const registered = { baseUrl: h.model.baseUrl };
+      const getProvider = vi.fn((providerId: string) => (providerId === alias ? registered : undefined));
+      Object.defineProperty(h.ctx, "modelRegistry", { value: { getProvider } });
+      h.start();
+
+      const aliasRefresh = h.request(QUERY, { refresh: true });
+      const unrelatedRefresh = h.request(QUERY, { providerId: "deepseek", refresh: true });
+      const aliasSignal = h.callbacks.refresh.mock.calls[0]?.[2];
+      const unrelatedSignal = h.callbacks.refresh.mock.calls[1]?.[2];
+      expect(await h.request(CAPABILITIES).result).toMatchObject({ providerId: alias, supported: true });
+      expect(aliasSignal?.aborted).toBe(false);
+      expect(h.notifications).toEqual([]);
+
+      let reentrant: Promise<UsageQueryResultV1 | UsageCapabilitiesResultV1> | undefined;
+      aliasSignal?.addEventListener("abort", () => {
+        reentrant = h.request(CAPABILITIES).result;
+      });
+      const abortedAtNotification: Array<boolean | undefined> = [];
+      h.eventBus.on("usage:changed:v1", () => abortedAtNotification.push(aliasSignal?.aborted));
+
+      registered.baseUrl = "https://proxy.example";
+      const priorLookups = getProvider.mock.calls.length;
+      h.request(channel, { refresh: true, respond: () => false });
+      expect(getProvider).toHaveBeenCalledTimes(priorLookups);
+      expect(aliasSignal?.aborted).toBe(false);
+      expect(h.notifications).toEqual([]);
+
+      const unsupported = {
+        status: "ready",
+        providerId: alias,
+        supported: false,
+        measurements: [],
+        supportsRefresh: false,
+      };
+      expect(await h.request(channel, { refresh: true }).result).toEqual(
+        channel === CAPABILITIES ? unsupported : { status: "unavailable", providerId: alias, reason: "unsupported" },
+      );
+      expect(h.notifications).toMatchObject([{ providerId: alias, reason: "invalidated" }]);
+      expect(abortedAtNotification).toEqual([true]);
+      expect(await reentrant).toEqual(unsupported);
+      expect(await aliasRefresh.result).toMatchObject({ providerId: alias, reason: "stale-context" });
+      expect(unrelatedSignal?.aborted).toBe(false);
+      expect(h.callbacks.refresh).toHaveBeenCalledTimes(2);
+
+      aliasBackend.resolve(ready(alias));
+      unrelatedBackend.resolve(ready("deepseek"));
+      expect(await unrelatedRefresh.result).toEqual(ready("deepseek"));
+      h.api.stop(h.ctx);
+      expect(h.notifications).toMatchObject([
+        { providerId: alias, reason: "invalidated" },
+        { providerId: "deepseek", reason: "invalidated" },
+      ]);
+    },
+  );
+
+  it.each([
+    { path: "path-b", invalidates: true },
+    { path: "path-a", invalidates: false },
+  ])("invalidates changed alias paths before replacement auth ($path)", async ({ path, invalidates }) => {
+    const alias = "codex-alias";
+    const unrelated = "deepseek";
+    const firstBackend = deferred<UsageQueryResultV1>();
+    const unrelatedBackend = deferred<UsageQueryResultV1>();
+    const preAuth = deferred<void>();
+    const resolveAuth = vi.fn();
+    const caller = new AbortController();
+    const h = harness();
+    h.model.provider = alias;
+    const registered = { baseUrl: `${h.model.baseUrl}/path-a` };
+    Object.defineProperty(h.ctx, "modelRegistry", {
+      value: { getProvider: (providerId: string) => (providerId === alias ? registered : undefined) },
+    });
+    h.start();
+    expect(await h.request(CAPABILITIES).result).toMatchObject({ providerId: alias, supported: true });
+    expect(await h.request(QUERY, { refresh: true }).result).toEqual(ready(alias));
+
+    h.callbacks.refresh
+      .mockImplementationOnce(() => firstBackend.promise)
+      .mockImplementationOnce(() => unrelatedBackend.promise)
+      .mockImplementationOnce(async (_ctx, _providerId, _signal, _deadlineAt, checkCurrent) => {
+        await preAuth.promise;
+        checkCurrent();
+        resolveAuth();
+        return ready(alias);
+      });
+    const first = h.request(QUERY, { refresh: true });
+    const independent = h.request(QUERY, { providerId: unrelated, refresh: true });
+    const independentSignal = h.callbacks.refresh.mock.lastCall?.[2];
+    registered.baseUrl = `${h.model.baseUrl}/${path}`;
+    h.request(QUERY, { refresh: true, respond: () => false });
+    expect(h.callbacks.invalidateProvider).not.toHaveBeenCalled();
+    expect(h.notifications).toEqual([]);
+
+    const replacement = h.request(QUERY, { refresh: true, signal: caller.signal });
+    expect(replacement.offered).toHaveLength(1);
+    expect(h.callbacks.refresh).toHaveBeenCalledTimes(4);
+    const cacheInvalidations = invalidates ? [[alias]] : [];
+    const invalidationEvents = invalidates ? [{ providerId: alias, reason: "invalidated" }] : [];
+    expect(h.callbacks.invalidateProvider.mock.calls).toEqual(cacheInvalidations);
+    expect(h.notifications).toMatchObject(invalidationEvents);
+
+    caller.abort();
+    expect(await first.result).toEqual({ status: "unavailable", providerId: alias, reason: "stale-context" });
+    expect(await replacement.result).toEqual({ status: "unavailable", providerId: alias, reason: "cancelled" });
+    expect(independentSignal?.aborted).toBe(false);
+    firstBackend.resolve(ready(alias));
+    preAuth.resolve();
+    unrelatedBackend.resolve(ready(unrelated));
+    expect(await independent.result).toEqual(ready(unrelated));
+    expect(resolveAuth).not.toHaveBeenCalled();
+    expect(h.callbacks.invalidateProvider.mock.calls).toEqual(cacheInvalidations);
+    expect(h.notifications).toMatchObject(invalidationEvents);
+  });
+
+  it("invalidates only the provider whose saved billing target changes", async () => {
+    const h = harness();
+    h.targets.set("fireworks", "team-one");
+    h.start();
+    const affected = h.request(QUERY, { providerId: "fireworks", refresh: true });
+    const unaffected = h.request(QUERY, { providerId: "deepseek", refresh: true });
+    h.targets.set("fireworks", "team-two");
+    h.api.observe(h.ctx);
+
+    expect(await affected.result).toEqual({ status: "unavailable", providerId: "fireworks", reason: "stale-context" });
+    expect(await unaffected.result).toEqual(ready("deepseek"));
+    expect(h.callbacks.invalidateProvider.mock.calls).toEqual([["fireworks"]]);
+    expect(h.notifications).toMatchObject([{ providerId: "fireworks", reason: "invalidated" }]);
+  });
+
+  it("invalidates only the alias if its registered origin changes before refresh delivery", async () => {
+    const alias = "codex-alias";
+    const aliasBackend = deferred<UsageQueryResultV1>();
+    const unrelatedBackend = deferred<UsageQueryResultV1>();
+    const h = harness(async (_ctx, providerId) =>
+      providerId === alias ? aliasBackend.promise : unrelatedBackend.promise,
+    );
+    h.model.provider = alias;
+    const registered = { baseUrl: h.model.baseUrl };
+    Object.defineProperty(h.ctx, "modelRegistry", {
+      value: { getProvider: (providerId: string) => (providerId === alias ? registered : undefined) },
+    });
+    h.start();
+    const aliasRefresh = h.request(QUERY, { refresh: true });
+    const unrelatedRefresh = h.request(QUERY, { providerId: "deepseek", refresh: true });
+    expect(h.callbacks.refresh.mock.calls.map((call) => call[1])).toEqual([alias, "deepseek"]);
+    expect(h.notifications).toEqual([]);
+
+    // No new request or lifecycle event observes the registration change.
+    registered.baseUrl = "https://proxy.example";
+    aliasBackend.resolve(ready(alias));
+    expect(await aliasRefresh.result).toEqual({ status: "unavailable", providerId: alias, reason: "stale-context" });
+    expect(h.callbacks.refresh.mock.calls[0]?.[2].aborted).toBe(true);
+    expect(h.callbacks.refresh.mock.calls[1]?.[2].aborted).toBe(false);
+    unrelatedBackend.resolve(ready("deepseek"));
+    expect(await unrelatedRefresh.result).toEqual(ready("deepseek"));
+    expect(h.notifications).toMatchObject([{ providerId: alias, reason: "invalidated" }]);
   });
 
   it("publishes observed invalidation before reentrant requests and does not repeat exposure hints", async () => {
