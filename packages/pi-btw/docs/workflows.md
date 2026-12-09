@@ -66,8 +66,8 @@ At constrained sizes, the active input cursor takes priority over queue previews
 The [appearance reference](./native-appearance.md) records native-default comparisons and limits.
 The default **Fullscreen** layout gives the side thread the complete workspace.
 **Side thread left** and **Side thread right** place it beside Pi's native, live main-thread rendering; terminals narrower than 80 columns show only the side thread.
-A single muted divider separates the panes; click either pane or use the displayed pane-switch key to move keyboard focus.
-By default, the switch key is the first usable F6, F7, or F8; it can be changed in [Keybindings](../README.md#keybindings).
+A single muted divider separates the panes. Click either pane to move keyboard focus, or press the pane-switch key if you configured one.
+`switchPane` is unbound by default; the footer shows a switch-key hint only when a configured key is usable. See [Keybindings](../README.md#keybindings).
 Nested overlays keep their input ownership and block background pane switching.
 Drag the divider with the primary mouse button to resize the side thread between 20% and 80% of the workspace.
 Releasing the button saves that side-thread ratio for either pane placement; a failed save restores the last saved width and reports the error.
@@ -76,7 +76,7 @@ The mouse wheel scrolls the pane under the pointer without moving keyboard focus
 A branch selected through **Start from main thread tree…** supplies side-model context but does not replace the active main thread shown in the other pane.
 The main agent may keep running, and the main pane redraws its progress while either pane is active.
 With **Main focus**, submissions start or steer main work without closing BTW, whether BTW opened while the main agent was idle or responding.
-The initial manager, fullscreen-only workspace, and floating window are modal; only a split releases the command wait after its first view mounts and receives focus.
+The initial manager and fullscreen-only workspace are modal: Pi waits for them to close. A split workspace or a floating window that supports focus transfer releases that wait after its first view is ready.
 Another `/btw` invocation warns instead of opening an overlapping manager or workspace, including during startup and cleanup.
 Submit each question with Pi's effective editor submission binding, Enter by default; successful prior questions and answers remain available to the side model.
 
@@ -86,7 +86,7 @@ With **Copy selection automatically** off, the selection stays highlighted and P
 Manual copying requires Pi's fullscreen selection APIs; if unavailable, pi-btw restores the main TUI and asks you to update Pi or re-enable automatic copying.
 The view reports `No selection to copy`, `Copied!`, or a sanitized clipboard error for the request; actual clipboard access still depends on the operating system and terminal.
 Right-click clipboard paste is not installed because Pi has no public clipboard-read callback for this workspace.
-Ctrl+C always cancels the side flow, even if `app.message.copy` is also mapped to Ctrl+C.
+With BTW focused, Ctrl+C cancels the side flow even if `app.message.copy` also uses Ctrl+C.
 
 Use Pi's effective transcript-search binding (`Ctrl+Shift+F` by default) to search the displayed transcript, excluding the footer.
 Search remains available while answering, covering previous turns and the current question; the current answer appears only after the response completes.
@@ -102,17 +102,36 @@ Click it or use Pi's effective `tui.altScreen.bottom` binding (`Ctrl+End` by def
 
 ## Floating window
 
-Select **Floating** under **Side-thread layout**. Pi draws BTW over the main conversation without changing terminal modes. In Pi's fullscreen mode, click the controls in the top-right corner:
+Select **Floating** under **Side-thread layout**. Pi draws BTW above the main conversation without changing terminal modes. BTW has keyboard focus when it opens.
+
+### Switch focus
+
+- In Pi fullscreen mode, click the exposed main editor to focus it and place the cursor. Single-click the floating window to return to BTW. This works on the transcript, input area, blank space, and title. No pane-switch key is required.
+  - Window controls and links keep their own actions. Scrolling and dragging to select text do not switch focus.
+- If you configure a usable `switchPane` key, press it to switch focus in either Pi mode. Pi regular mode leaves mouse input to the terminal. Without a usable switch key in regular mode, close BTW to return to the main editor. In either mode, BTW stays modal if Pi cannot transfer focus safely.
+- The only title text is `BTW`, even when adjusting, minimized, or maximized. When the frame has keyboard focus, its title is bold and its border uses the theme's accent color. Otherwise the title is regular and the border is neutral. No shortcut or focus text appears in the title.
+- When the main editor has focus, you can edit, submit, or steer as usual. The BTW window stays above the main conversation at the same size and position. If it covers the editor, move, resize, or minimize it first. Switching focus preserves the BTW draft and scroll position and does not interrupt an answer.
+- **Ctrl+C** closes the floating window when BTW has focus. In the main editor, it keeps Pi's native action.
+
+### Move, resize, minimize, or restore
+
+In Pi fullscreen mode, drag the title text to move the normal-sized window or drag an edge or corner to resize it. The title-bar icons remain clickable without keyboard shortcuts:
 
 | Button | Action |
 | --- | --- |
-| `−` / `+` | Minimize to a one-line bar at the bottom, or restore the previous size. BTW keeps keyboard focus and preserves your draft. |
+| `−` / `+` | Minimize to a one-line bar at the bottom, or restore the previous size and position. This does not switch focus. The window stays minimized until you restore it. |
 | `□` / `❐` | Fill the terminal, or restore the previous window size and position. |
 | `×` | Close the BTW window, just like **Ctrl+C**. |
 
-The title shows keyboard shortcuts for minimizing and maximizing (usually **F4** and **F5**). Use them in either Pi mode; regular mode does not send mouse clicks to the window. The keys can change if they conflict with other bindings, and a narrow window may hide some hints or buttons.
+A narrow window can hide some buttons. For keyboard control in either Pi mode, open `/btw` → **Settings** and set **Side-thread layout** to **Floating**. Edit the **Move/resize window shortcut** or **Minimize/restore window shortcut** row. Both are unbound by default. Choose **Clear shortcut** to remove an assignment. See [Keybindings](../README.md#keybindings) for example keys.
 
-To move or resize the normal-sized window, drag the title text or any edge in fullscreen mode. With the keyboard, press the move/resize key shown in the title (usually **F10**), then use the arrow keys to move or **Shift+arrow** to resize. Press **Escape** or the same function key to finish adjusting. The window stays within the terminal and remembers its size and position across BTW screens. Reopening starts centered.
+To move or resize with the keyboard:
+
+1. With the normal-sized BTW window focused, press your configured move/resize key to enter adjustment mode.
+2. Press the arrow keys to move. Hold **Shift** with an arrow key to resize from the right or bottom edge. If the arrows conflict with other bindings, use **WASD** to move and **Shift+WASD** to resize, if those keys are available.
+3. Press **Escape** or the same move/resize key to finish and keep the new size and position. The window stays within the terminal and keeps its bounds across BTW screens. Closing and reopening starts centered.
+
+With BTW focused, press your configured minimize key to collapse the window to a one-line bar. Press it again to restore the previous size and position. Keyboard maximize is independent: press **F5** to maximize and again to restore the normal window. If F5 conflicts, BTW uses the first usable key from **F3** and **F2**. If none is usable, use the mouse control in Pi fullscreen mode.
 
 Use Pi's paging keys to scroll the side transcript, or the mouse wheel over the window in fullscreen mode. Use a dedicated fullscreen or split layout for BTW transcript search and BTW's mouse selection and copy controls.
 
@@ -131,7 +150,7 @@ A failed response remains visible without discarding later queued questions.
 The bounded preview above the editor shows queued questions in order and an omitted-item count when needed.
 Steering does not append to the main conversation or editor.
 
-The configured exit shortcut, or the permanent Ctrl+C hard-cancel key, cancels the active response and discards the current draft and steering queue.
+With BTW focused, press Ctrl+C or the configured exit shortcut to cancel the active response and discard the current draft and steering queue. With Main focus in a floating workspace, Ctrl+C keeps Pi's native action and leaves BTW open.
 Completed questions, answers, and visible errors remain resumable until the extension instance ends.
 
 ## Bring context to the main editor

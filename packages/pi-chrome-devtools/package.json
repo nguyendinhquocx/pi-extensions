@@ -1,6 +1,6 @@
 {
   "name": "@narumitw/pi-chrome-devtools",
-  "version": "0.54.6",
+  "version": "0.54.7",
   "description": "Pi extension that exposes Chrome DevTools Protocol tools.",
   "type": "module",
   "license": "MIT",
@@ -43,11 +43,11 @@
     "@earendil-works/pi-coding-agent": "1.8.0",
     "@earendil-works/pi-tui": "1.8.0",
     "esbuild": "0.28.2",
-    "typebox": "1.4.7",
+    "typebox": "1.4.8",
     "typescript": "7.0.2"
   },
   "dependencies": {
-    "@narumitw/pi-tui-kit": "^0.75.0"
+    "@narumitw/pi-tui-kit": "^0.76.0"
   },
   "repository": {
     "type": "git",

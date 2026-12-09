@@ -169,15 +169,15 @@ Trusted commands can still mutate data or execute code with Pi's permissions; se
 ## 🧭 Planning and implementation
 
 Each new Plan workflow starts with questionnaires enabled.
-In TUI, Alt+S switches between questionnaires and free discussion only when the main editor is idle or the current workflow's questionnaire is open; it does not toggle Plan mode itself.
-Use the active `/plan` menu if Alt+S conflicts with another Pi keybinding or your terminal does not send it to Pi.
+In TUI, Ctrl+Shift+S switches between questionnaires and free discussion by default. It works while the main editor is idle or the current workflow's questionnaire is open; it does not toggle Plan mode itself.
+Use the active `/plan` menu when idle if your terminal cannot send this key or another binding takes priority. To change the key, open `/plan settings` → **Interaction shortcut**, then run `/reload` or restart Pi.
 Other running work does not accept the toggle.
 Switching from a questionnaire discards all unfinished answers and notes, leaves the main prompt draft unchanged, and stops the questionnaire run without sending a message.
 Enabling questionnaires again does not call the model or reopen old questions.
 
 Free discussion keeps the same tool permissions and allows plain-text questions without questionnaire dialogs.
 Completed plans are still displayed, stored, and marked `plan ready`, but no automatic action menu opens; use `/plan` manually to implement, save, export, revise, exit, or enable questionnaires.
-The editor widget shows the interaction mode and the available Alt+S or `/plan` entry point, including when a plan is ready.
+The editor widget shows the interaction mode, the `/plan` fallback, and the registered shortcut, including when a plan is ready.
 In fullscreen TUI mode, click the **Plan mode** divider or any body row, including its blank right side, to collapse or expand it. Collapse changes only the display, not the workflow or tool permissions. The choice survives status updates and branch navigation, but resets on session replacement or reload. Open `/plan` without arguments to expand it from the keyboard.
 The interaction mode restores with the active workflow on reload or resume; a new workflow starts with questionnaires enabled.
 See [interaction switching](./docs/command-workflows.md#questionnaires-and-free-discussion) for RPC behavior and recovery.
@@ -210,6 +210,7 @@ A tool registered or first made available later waits for the next Plan workflow
 If an extension overrides a built-in tool with the same name, Pi exposes the effective tool for that name and the selector shows that source.
 
 A complete Plan mode answer should appear only after the agent has resolved discoverable facts and high-impact user decisions.
+New workflows use the [default Markdown template](./templates/plan.md) for both managed drafts and read-only plans. It includes a title, goal, changes, and verification, with optional sections for non-goals, rollback or recovery, and assumptions. To use a different structure, specify it in your planning prompt. Plan mode does not require specific headings to complete or export a plan.
 In an eligible workflow, the agent maintains the Markdown draft with Pi's native `write`, `edit`, and `read`, then calls `plan_mode_complete({})` alone. The tool validates the file and stores its full contents as a session snapshot. `/plan show`, save, export, and implementation use that snapshot, not the live draft. See [managed Markdown drafts](./docs/command-workflows.md#managed-markdown-drafts) for eligibility, storage, and limits.
 Read-only workflows still call `plan_mode_complete({ plan })` with the complete Markdown. Neither workflow accepts empty or whitespace-only plans or plans longer than 50,000 JavaScript characters.
 When the Plan pane shows the completed plan, the live tool result shows a short confirmation instead of repeating the Markdown. If the pane is hidden or unavailable, the full result appears in the conversation. `/plan show`, exports, and non-interactive tool results still include the full plan.
@@ -325,7 +326,7 @@ Plan and Normal requests share one append-only conversation.
 The extension appends one hidden, model-visible, versioned Plan contract before the first Plan prompt and one Normal contract before the first post-Plan Normal or implementation prompt.
 Ordinary linear turns do not rewrite or duplicate these contracts.
 A separate versioned interaction contract is appended when a workflow starts or the user switches between questionnaires and discussion; existing Plan contracts and conversation history are not rewritten.
-The Plan contract explains native-tool opt-in and per-call nested enforcement; this wording changes future Plan transitions without rewriting existing transition messages.
+The Plan contract includes the default Markdown template and explains native-tool opt-in and per-call nested enforcement. Updates to that contract do not rewrite existing transition messages.
 **Implement here** retains the Plan dialogue, structured questions, tool calls, completion evidence, and `Implement the plan.` kickoff in order.
 **Start fresh and implement** is the isolation path and transfers only the approved plan plus the Normal contract to a linked session.
 
@@ -405,7 +406,7 @@ The optional file is read at session start and watched for changes; only an expl
 By default, Plan mode inherits thinking, allows active safe built-ins, uses the planning model and thinking level for fresh implementation, exports to `PLAN.md`, and relies on ordinary conversation history after implementation starts.
 The existing Plan-mode toggle shortcut (`toggleShortcut`) is disabled unless configured; enabling, changing, or removing it takes effect after `/reload` or restarting Pi.
 Until then, that shortcut binding stays unchanged.
-This setting does not configure the Alt+S shortcut for switching between questionnaires and free discussion.
+The separate [`interactionShortcut`](./docs/settings.md#interaction-shortcut) setting switches between questionnaires and free discussion. Its default is Ctrl+Shift+S.
 In the terminal UI, choose **Plan pane** to use a fullscreen split on the right (default) or left, a read-only **floating** preview in regular or fullscreen TUI, or no pane. Changes apply immediately.
 Workflow defaults apply to later workflows; an active implementation keeps its captured reinjection policy.
 The export destination affects the next export immediately.
@@ -452,6 +453,7 @@ packages/pi-plan-mode/
 ├── dist/                              # Generated Jiti runtime
 ├── scripts/build-runtime.mjs          # Runtime builder
 ├── docs/                              # Published reference documentation
+├── templates/                         # Default Markdown plan format
 └── test/                              # Behavior and lifecycle coverage
 ```
 
