@@ -24,6 +24,7 @@ footer without applying it.
 - Offers opt-in Jujutsu, native RAM/optional Linux swap, and Linux sysfs battery modules, all disabled by default.
 - Wraps native multiline layouts to terminal width, with an ellipsis fallback for a grapheme wider than the terminal.
 - Keeps rendering pure while refreshing filesystem, process, and network-derived data through bounded caches.
+- Styles the main input editor's top and bottom borders independently, including the native Working label.
 - Uses `/starship` for named TOML profiles, live previews, presets, customization, and recovery history.
 - Offers a separate configuration chat with the bundled skill and draft-only file tools; valid edits preview immediately without reload.
 - Shares settings through unlisted GitHub Gists and reviews imported settings before replacement.
@@ -149,9 +150,32 @@ The module is disabled by default. Setting `disabled = false` also makes it avai
 In a branch with a merge request (MR), the footer can show `MR !42 · ×` for a failed pipeline. If no MR is available, the module is empty; if only review data is missing or inconclusive, the review marker is empty.
 See [module behavior](./skills/configure-pi-starship/references/modules.md#gitlab-merge-requests) for status symbols and format options.
 
+## Main editor borders
+
+Add either table to `pi-starship.toml`. Keep the root `format` (the footer layout) above any tables.
+
+```toml
+[editor.top_border]
+symbol = '━'
+style = 'pi:thinkingHigh'
+format = '$fill'
+working_format = '$fill([ $working ](bold pi:accent))$fill'
+
+[editor.bottom_border]
+symbol = '─'
+style = 'fg:pi:muted bg:236'
+format = '$fill[ Pi ](bold pi:muted)$fill'
+```
+
+The borders support `symbol`, `style`, and a one-line `format` with `$fill`. Only the top border supports `working_format` with `$working`, Pi's current spinner and message. Omit that field to keep Working unchanged.
+
+Border customization uses the editor hooks verified on Pi 1.9.0. If your Pi version lacks them or another extension owns the editor, the footer still works. Pi also keeps its native borders when it needs to show scroll hints, non-Working statuses, or a Working label that does not fit the custom layout.
+
+Previews show only the footer. To restore Pi's editor borders without changing the footer, remove the border tables and use **Configuration** → **Reload from disk…** in `/starship`. See the [border reference](./skills/configure-pi-starship/references/configuration.md#main-editor-borders) for defaults and validation.
+
 ## 🧠 Configuration chat
 
-Open `/starship` → **Configure with agent** to adjust the footer in a separate, temporary conversation.
+Open `/starship` → **Configure with agent** to adjust the footer or main editor borders in a separate, temporary conversation.
 The agent explicitly loads `configure-pi-starship` and uses the model and thinking level selected when the chat opens, through Pi's current provider authentication.
 The main conversation, tools, and model selection are unchanged; the chat is not persisted and has no automatic compaction or retry workflow.
 Its usage is separate from the main session's usage totals.
@@ -193,7 +217,7 @@ Choose **Continue** in the exact-draft save review; cancelling discards the temp
 If Ctrl+S conflicts with a native editing, cancel, or message action, **F2** is used instead. If both are reserved, saving is unavailable until one shortcut is free; no save shortcut is shown.
 Review the exact draft, then choose a destination from **Save draft to a profile**. Choose the first row, **New profile…**, and enter an unused name to create a profile. You can search the list to select an existing profile. The list omits unreadable files; you can still save under an unused name.
 Selecting an existing profile or entering its name asks you to confirm replacement of the complete saved file. The list and confirmation show repeated spaces and other whitespace as escape sequences, such as `\u2028`, so distinct names stay distinguishable. If the file changes while you confirm, Starship does not replace it. Repair invalid profiles from **Profiles** first. To keep both versions, save under a new name.
-A separate confirmation asks whether to apply the saved profile to the current footer without reload. Applying retains the previous active document in History.
+A separate confirmation asks whether to apply the saved profile without reload. Applying updates the footer and configured main editor borders and retains the previous active document in History.
 Declining closes the chat, keeps the saved profile, and leaves active settings unchanged; an application failure also retains the profile.
 Applying can start enabled module commands and network requests; review those settings first.
 Cancelling profile selection, naming, or replacement returns to the chat with the draft intact. Closing, discarding, session replacement, or shutdown removes the temporary draft, not a previously saved profile.
@@ -277,22 +301,6 @@ Create `src/modules/<name>.ts` with its format variables, defaults, and runtime 
 Configuration names, validation variables, defaults, and `$all` ordering are derived from that catalog.
 Add the module to the built-in root format only when it should be visible by default, then document and test its user-facing values.
 Keep `extension_status` last in the catalog so arbitrary third-party statuses follow native module output.
-
-## 🗂️ Package layout
-
-```text
-packages/pi-starship/
-├── src/                               # Modules, formats, presets, and runtime collectors
-│   ├── index.ts                       # Thin Pi entrypoint
-│   └── pi-starship.ts                 # Footer lifecycle and cached refresh
-├── dist/                              # Generated Jiti runtime
-├── scripts/build-runtime.mjs          # Runtime builder
-├── docs/                              # Configuration chat runtime and terminal handoff
-├── skills/configure-pi-starship/      # Authoritative configuration skill and references
-└── test/                              # Behavior and lifecycle coverage
-```
-
-The generated runtime is built from `src/index.ts` and does not import back into `src`.
 
 ## 🔎 Keywords
 

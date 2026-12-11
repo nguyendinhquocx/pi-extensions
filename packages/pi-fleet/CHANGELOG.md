@@ -1,5 +1,23 @@
 # @narumitw/pi-fleet
 
+## 0.5.0
+
+### Minor Changes
+
+- 88e9f31: Add an opt-in Debug mode to `/fleet` Settings. When enabled at session start, it records sanitized events in `pi-fleet.log` and makes `pi_fleet_debug` available for live terminal preflight and local group diagnostics.
+- be8af9b: Add Superlogical Rex as a terminal backend on macOS and Linux. Pi Fleet can detect the current Rex pane automatically or select it with `terminal: "rex"`. Rex 1.0.1 or newer is required. Splits preserve focus and report success only after the child Pi authenticates.
+
+## 0.4.0
+
+### Minor Changes
+
+- 506a34b: Add a `launchTimeoutMs` setting for the child readiness deadline, which was fixed at 15 seconds.
+  
+  A Pi process that loads a large extension set can take longer than 15 seconds to start in a new pane, and the parent then reported a readiness timeout for a child that was already running. The deadline now reads from `pi-fleet.json` (1000 to 600000 ms, default unchanged) and the timeout error names the value that applied.
+- e62b374: Add a Herdr terminal backend: `herdr` is now a `terminal` value, a Settings choice, and an automatic candidate when `HERDR_ENV=1` and `HERDR_PANE_ID` identify the current pane.
+  
+  Splits use `herdr pane split --current` with the cwd and `--no-focus`. Left and up use a native split followed by a pane swap. Pi Fleet submits a quoted launcher path and keeps launch variables in the private self-deleting launcher, not in the pane shell. Herdr 0.9.5 is the minimum.
+
 ## 0.3.18
 
 ### Patch Changes

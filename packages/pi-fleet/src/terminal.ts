@@ -1,9 +1,33 @@
-export type FleetTerminal = "tmux" | "ghostty" | "zellij";
+export const FLEET_TERMINALS = ["tmux", "ghostty", "zellij", "herdr", "rex"] as const;
+export type FleetTerminal = (typeof FLEET_TERMINALS)[number];
 export type FleetTerminalPreference = "auto" | FleetTerminal;
 export type TerminalSplitDirection = "right" | "down" | "left" | "up";
 
+export const TERMINAL_CHECK_FAILURES = [
+  "not_detected",
+  "unsupported_platform",
+  "invalid_terminal_context",
+  "command_failed",
+  "output_limit",
+  "invalid_version",
+  "version_too_old",
+  "probe_failed",
+] as const;
+export type TerminalCheckFailure = (typeof TERMINAL_CHECK_FAILURES)[number];
+
+export function terminalCheckError(error: Error, reason: TerminalCheckFailure): Error {
+  return Object.assign(error, { terminalCheckFailure: reason });
+}
+
+export function terminalCheckFailure(error: unknown): TerminalCheckFailure {
+  const reason = error instanceof Error && "terminalCheckFailure" in error ? error.terminalCheckFailure : undefined;
+  return TERMINAL_CHECK_FAILURES.find((known) => known === reason) ?? "probe_failed";
+}
+
 const TMUX_PANE_ID = /^%\d{1,20}$/u;
 const ZELLIJ_PANE_ID = /^\d{1,20}$/u;
+const HERDR_PANE_ID = /^w[0-9A-Za-z]{1,20}:p[0-9A-Za-z]{1,20}$/u;
+export const REX_BLOCK_ID = /^block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 
 export interface FleetTerminalPort {
   assertAvailable(signal?: AbortSignal): Promise<string>;
@@ -17,9 +41,13 @@ export interface FleetTerminalPort {
   }): Promise<{ terminalId: string; version: string }>;
 }
 
+export function isFleetTerminal(value: unknown): value is FleetTerminal {
+  return FLEET_TERMINALS.some((terminal) => terminal === value);
+}
+
 export function normalizeTerminal(value: unknown): FleetTerminal {
-  if (value === "tmux" || value === "ghostty" || value === "zellij") return value;
-  throw new Error("Pi Fleet terminal must be tmux, ghostty, or zellij");
+  if (isFleetTerminal(value)) return value;
+  throw new Error("Pi Fleet terminal must be tmux, ghostty, zellij, herdr, or rex");
 }
 
 export function resolveTerminalPreference(
@@ -31,9 +59,16 @@ export function resolveTerminalPreference(
   if (environment.ZELLIJ && ZELLIJ_PANE_ID.test(environment.ZELLIJ_PANE_ID ?? "")) {
     return "zellij";
   }
+  if (environment.HERDR_ENV === "1" && HERDR_PANE_ID.test(environment.HERDR_PANE_ID ?? "")) {
+    return "herdr";
+  }
+  if (REX_BLOCK_ID.test(environment.REX_BLOCK ?? "")) return "rex";
   if (environment.TERM_PROGRAM === "ghostty") return "ghostty";
-  throw new Error(
-    "Pi Fleet could not detect a supported terminal for defaultTerminal auto; run inside tmux, Zellij, or Ghostty, or pin defaultTerminal in Settings",
+  throw terminalCheckError(
+    new Error(
+      "Pi Fleet could not detect a supported terminal for defaultTerminal auto; run inside tmux, Zellij, Herdr, Rex, or Ghostty, or pin defaultTerminal in Settings",
+    ),
+    "not_detected",
   );
 }
 
@@ -45,6 +80,10 @@ export function terminalLabel(terminal: FleetTerminal): string {
       return "Ghostty";
     case "zellij":
       return "Zellij";
+    case "herdr":
+      return "Herdr";
+    case "rex":
+      return "Rex";
   }
 }
 

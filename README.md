@@ -62,6 +62,7 @@ These extensions are part of my daily Pi setup:
 | [`pi-illustrate`](./packages/pi-illustrate) | Preview static SVG and Mermaid diagrams through Kitty graphics, with appearance-aware resizing and optional model images. | [Install locally](./packages/pi-illustrate#-install); not yet published |
 | [`pi-inline`](./packages/pi-inline) | Style badges and preview local file citations and optional wikilinks in the terminal. | `pi install npm:@narumitw/pi-inline` |
 | [`pi-lsp`](./packages/pi-lsp) | Language-server diagnostics and code actions across JavaScript, TypeScript, Python, Rust, Go, Ruby, C/C++, JVM, .NET, Swift, shell, infrastructure formats, and more. | `pi install npm:@narumitw/pi-lsp` |
+| [`pi-monty`](./packages/pi-monty) | Run Python in a fresh Monty sandbox and return structured results. | [Try locally](./packages/pi-monty#-install); not published |
 | [`pi-plan-mode`](./packages/pi-plan-mode) | Codex-like, read-only `/plan` collaboration before implementation begins. | `pi install npm:@narumitw/pi-plan-mode` |
 | [`pi-subagents`](./packages/pi-subagents) | Start bounded background Pi jobs with authenticated main-agent messaging. | `pi install npm:@narumitw/pi-subagents` |
 
@@ -205,7 +206,8 @@ Hook installation is explicit; `npm install` does not install Git hooks.
 See [`prek.toml`](./prek.toml) for the hook order and file filters. Use `/delete-comment`
 in a trusted Pi checkout to review a cleanup batch and shrink the
 [source comment baseline](./docs/source-comments.md).
-CI runs the README linter and the source comment ratchet. For a local README check, run `uv run scripts/check_readmes.py`.
+The source comment check runs in the local pre-commit hook, not in CI.
+CI still runs the README linter. For a local README check, run `uv run scripts/check_readmes.py`.
 See the [extension guide](./docs/extension-conventions.md) and [settings guide](./docs/extension-settings.md) when changing extension behavior.
 Run `prek run --all-files` to run all hooks manually, or select one by ID, such as
 `prek run zizmor --all-files`; typechecks still use the Git index.

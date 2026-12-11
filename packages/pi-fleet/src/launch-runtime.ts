@@ -1,9 +1,18 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { FleetLaunchDependencies } from "./fleet-controller.js";
-import { GhosttyAdapter, GhosttyLaunchError } from "./ghostty.js";
+import { assertGhosttyContext, GhosttyAdapter, GhosttyLaunchError } from "./ghostty.js";
+import { HerdrAdapter, HerdrLaunchError } from "./herdr.js";
 import { createPiLauncher } from "./launcher.js";
 import { resolvePiInvocation } from "./pi-invocation.js";
-import type { FleetTerminal, FleetTerminalPort } from "./terminal.js";
+import { RexAdapter, RexLaunchError } from "./rex.js";
+import {
+  type FleetTerminal,
+  type FleetTerminalPort,
+  type FleetTerminalPreference,
+  resolveTerminalPreference,
+  type TerminalCheckFailure,
+  terminalCheckFailure,
+} from "./terminal.js";
 import { TmuxAdapter, TmuxLaunchError } from "./tmux.js";
 import { ZellijAdapter, ZellijLaunchError } from "./zellij.js";
 
@@ -14,6 +23,8 @@ export function defaultLaunchDependencies(pi: ExtensionAPI): FleetLaunchDependen
     createTmux: () => createDefaultTerminalPort(pi, "tmux"),
     createGhostty: () => createDefaultTerminalPort(pi, "ghostty"),
     createZellij: () => createDefaultTerminalPort(pi, "zellij"),
+    createHerdr: () => createDefaultTerminalPort(pi, "herdr"),
+    createRex: () => createDefaultTerminalPort(pi, "rex"),
     resolveInvocation: (args) => resolvePiInvocation(args),
     createLauncher: createPiLauncher,
   };
@@ -42,13 +53,73 @@ export function createDefaultTerminalPort(pi: ExtensionAPI, terminal: FleetTermi
       return new GhosttyAdapter(options);
     case "zellij":
       return new ZellijAdapter(options);
+    case "herdr":
+      return new HerdrAdapter(options);
+    case "rex":
+      return new RexAdapter(options);
   }
 }
 
-export function isTerminalLaunchError(
-  error: unknown,
-): error is GhosttyLaunchError | TmuxLaunchError | ZellijLaunchError {
-  return error instanceof GhosttyLaunchError || error instanceof TmuxLaunchError || error instanceof ZellijLaunchError;
+export function createTerminalPort(launch: FleetLaunchDependencies, terminal: FleetTerminal): FleetTerminalPort {
+  switch (terminal) {
+    case "tmux":
+      return launch.createTmux();
+    case "ghostty":
+      return launch.createGhostty();
+    case "zellij":
+      return launch.createZellij();
+    case "herdr":
+      return launch.createHerdr();
+    case "rex":
+      return launch.createRex();
+  }
+}
+
+export type TerminalDiagnosis = { source: "auto" | "configured" | "override" } & (
+  | { backend: FleetTerminal; status: "available"; version: string }
+  | { backend?: FleetTerminal; status: "unavailable"; reason: TerminalCheckFailure }
+  | { backend: "ghostty"; status: "not_checked"; reason: "automation_not_checked" }
+);
+
+export async function diagnoseTerminal(
+  createPort: (terminal: FleetTerminal) => FleetTerminalPort,
+  preference: FleetTerminalPreference,
+  override: FleetTerminal | undefined,
+  environment: Readonly<NodeJS.ProcessEnv>,
+  platform: NodeJS.Platform,
+  signal: AbortSignal,
+): Promise<TerminalDiagnosis> {
+  const source = override ? "override" : preference === "auto" ? "auto" : "configured";
+  let backend: FleetTerminal | undefined;
+  try {
+    signal.throwIfAborted();
+    backend = resolveTerminalPreference(override ?? preference, environment);
+    if (backend === "ghostty") {
+      assertGhosttyContext(platform, environment.TERM_PROGRAM);
+      return { source, backend, status: "not_checked", reason: "automation_not_checked" };
+    }
+    const version = await createPort(backend).assertAvailable(signal);
+    signal.throwIfAborted();
+    const numeric = /^\d{1,10}\.\d{1,10}(?:\.\d{1,10})?(?=$|[a-z+-])/u.exec(version)?.[0];
+    return numeric
+      ? { source, backend, status: "available", version: numeric }
+      : { source, backend, status: "unavailable", reason: "invalid_version" };
+  } catch (error) {
+    signal.throwIfAborted();
+    return { source, ...(backend ? { backend } : {}), status: "unavailable", reason: terminalCheckFailure(error) };
+  }
+}
+
+type TerminalLaunchError = GhosttyLaunchError | HerdrLaunchError | RexLaunchError | TmuxLaunchError | ZellijLaunchError;
+
+export function isTerminalLaunchError(error: unknown): error is TerminalLaunchError {
+  return (
+    error instanceof GhosttyLaunchError ||
+    error instanceof HerdrLaunchError ||
+    error instanceof RexLaunchError ||
+    error instanceof TmuxLaunchError ||
+    error instanceof ZellijLaunchError
+  );
 }
 
 export function createTerminalLaunchError(
@@ -56,7 +127,7 @@ export function createTerminalLaunchError(
   message: string,
   splitCreated: boolean,
   terminalId?: string,
-): GhosttyLaunchError | TmuxLaunchError | ZellijLaunchError {
+): TerminalLaunchError {
   switch (terminal) {
     case "tmux":
       return new TmuxLaunchError(message, splitCreated, terminalId);
@@ -64,5 +135,9 @@ export function createTerminalLaunchError(
       return new GhosttyLaunchError(message, splitCreated, terminalId);
     case "zellij":
       return new ZellijLaunchError(message, splitCreated, terminalId);
+    case "herdr":
+      return new HerdrLaunchError(message, splitCreated, terminalId);
+    case "rex":
+      return new RexLaunchError(message, splitCreated, terminalId);
   }
 }

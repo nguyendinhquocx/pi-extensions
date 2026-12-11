@@ -2,8 +2,10 @@ import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { MenuDefinition } from "@narumitw/pi-tui-kit";
 import type { FleetSnapshot, SpawnSessionInput } from "./fleet-controller.js";
 import type { FleetSettingsPatch, FleetSettingsState } from "./settings.js";
-import { type FleetTerminalPreference, terminalPreferenceLabel } from "./terminal.js";
+import { FLEET_TERMINALS, type FleetTerminalPreference, terminalPreferenceLabel } from "./terminal.js";
 import { safeError, safeTerminalLine } from "./text.js";
+
+const TERMINAL_PREFERENCES = ["auto", ...FLEET_TERMINALS] as const;
 
 export interface FleetMenuState extends FleetSnapshot, FleetSettingsState {
   settingsPath: string;
@@ -35,7 +37,16 @@ type Screen =
   | "status"
   | "help"
   | "leave";
-type Action = "spawn" | "start" | "join" | "send" | "setTerminal" | "setConfirmation" | "setPolicy" | "leave";
+type Action =
+  | "spawn"
+  | "start"
+  | "join"
+  | "send"
+  | "setTerminal"
+  | "setConfirmation"
+  | "setDebug"
+  | "setPolicy"
+  | "leave";
 
 const DIRECTION_OPTIONS = ["Right", "Down", "Left", "Up"] as const;
 
@@ -115,7 +126,7 @@ export function createFleetMenu(source: FleetMenuSource) {
             label: "Default terminal",
             description: "Automatically detect or pin the backend for launches without an override.",
             currentValue: terminalPreferenceLabel(state.settings.defaultTerminal),
-            values: ["Automatic", "tmux", "Ghostty", "Zellij"],
+            values: TERMINAL_PREFERENCES.map(terminalPreferenceLabel),
             action: "setTerminal",
           },
           {
@@ -125,6 +136,15 @@ export function createFleetMenu(source: FleetMenuSource) {
             currentValue: state.settings.confirmSessionLaunch ? "Ask" : "Skip",
             values: ["Ask", "Skip"],
             action: "setConfirmation",
+          },
+          {
+            id: "debug",
+            label: "Debug mode",
+            description:
+              "Write to pi-fleet.log and enable pi_fleet_debug. Changes apply on /reload or next session start.",
+            currentValue: state.settings.debug ? "On" : "Off",
+            values: ["Off", "On"],
+            action: "setDebug",
           },
         ],
       }),
@@ -165,7 +185,7 @@ export function createFleetMenu(source: FleetMenuSource) {
         lines: [
           "Pi Fleet connects explicit sessions owned by one OS user.",
           "New Pi session creates a separate process in a terminal split and preserves the parent.",
-          "Automatic selection prefers tmux, then Zellij 0.44+, then Ghostty 1.3+ on macOS.",
+          "Automatic selection prefers tmux, then Zellij 0.44+, Herdr 0.9.5+, Rex 1.0.1+, and Ghostty 1.3+ on macOS.",
           "Notify messages do not start turns, requests require recipient permission, and replies do not auto-trigger another turn.",
           "Groups, invites, peer state, and message deduplication are ephemeral.",
         ],
@@ -274,6 +294,14 @@ export function createFleetMenu(source: FleetMenuSource) {
           { confirmSessionLaunch: value !== "Skip" },
           `Confirm new sessions: ${value}.`,
         ),
+      setDebug: ({ ctx, signal, value }) =>
+        saveSettingsPatch(
+          source,
+          ctx,
+          signal,
+          { debug: value === "On" },
+          `Debug mode: ${value} on next session start or /reload.`,
+        ),
       setPolicy: async ({ ctx, signal, itemId }) => {
         const allow = itemId === "allow";
         if (itemId !== "allow" && itemId !== "block") {
@@ -320,18 +348,9 @@ export async function showFleetMenu(
 }
 
 function terminalSettingValue(value: string | undefined): FleetTerminalPreference {
-  switch (value) {
-    case "Automatic":
-      return "auto";
-    case "tmux":
-      return "tmux";
-    case "Ghostty":
-      return "ghostty";
-    case "Zellij":
-      return "zellij";
-    default:
-      throw new Error("Pi Fleet terminal setting is invalid");
-  }
+  const preference = TERMINAL_PREFERENCES.find((candidate) => terminalPreferenceLabel(candidate) === value);
+  if (!preference) throw new Error("Pi Fleet terminal setting is invalid");
+  return preference;
 }
 
 async function saveSettingsPatch(

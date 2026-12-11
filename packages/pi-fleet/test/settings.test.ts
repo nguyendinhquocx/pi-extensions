@@ -6,6 +6,7 @@ import path from "node:path";
 import { type TestContext, test } from "vitest";
 import {
   createFleetSettingsRuntime,
+  createInMemoryFleetSettingsRuntime,
   DEFAULT_FLEET_SETTINGS,
   loadFleetSettings,
   normalizeFleetSettingsDocument,
@@ -23,6 +24,7 @@ test("missing settings stay side-effect free until the first explicit save", asy
   assert.equal(loaded.kind, "missing");
   assert.deepEqual(loaded.settings, DEFAULT_FLEET_SETTINGS);
   assert.equal(DEFAULT_FLEET_SETTINGS.defaultTerminal, "auto");
+  assert.equal(DEFAULT_FLEET_SETTINGS.debug, false);
   assert.equal(exists(path.join(directory, "agent")), false);
 
   const runtime = createFleetSettingsRuntime({ path: settingsPath });
@@ -32,6 +34,22 @@ test("missing settings stay side-effect free until the first explicit save", asy
   assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
     confirmSessionLaunch: false,
   });
+  await runtime.update({ launchTimeoutMs: 60_000 });
+  assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
+    confirmSessionLaunch: false,
+    launchTimeoutMs: 60_000,
+  });
+  assert.equal(runtime.get().settings.launchTimeoutMs, 60_000);
+  assert.equal(runtime.get().sources.launchTimeoutMs, "user");
+});
+
+test("in-memory updates mark the launch timeout as user-supplied", async () => {
+  const runtime = createInMemoryFleetSettingsRuntime();
+  assert.equal(runtime.get().sources.launchTimeoutMs, "built-in");
+
+  const updated = await runtime.update({ launchTimeoutMs: 60_000 });
+  assert.equal(updated.settings.launchTimeoutMs, 60_000);
+  assert.equal(updated.sources.launchTimeoutMs, "user");
 });
 
 test("normalization accepts partial settings and rejects invalid owned values", () => {
@@ -42,21 +60,34 @@ test("normalization accepts partial settings and rejects invalid owned values", 
       future: { retained: true },
     }),
     {
-      settings: { defaultTerminal: "ghostty", confirmSessionLaunch: false },
-      sources: { defaultTerminal: "user", confirmSessionLaunch: "user" },
+      settings: { ...DEFAULT_FLEET_SETTINGS, defaultTerminal: "ghostty", confirmSessionLaunch: false },
+      sources: {
+        defaultTerminal: "user",
+        confirmSessionLaunch: "user",
+        launchTimeoutMs: "built-in",
+        debug: "built-in",
+      },
     },
   );
-  assert.deepEqual(normalizeFleetSettingsDocument({ defaultTerminal: "zellij" }), {
-    settings: { defaultTerminal: "zellij", confirmSessionLaunch: true },
-    sources: { defaultTerminal: "user", confirmSessionLaunch: "built-in" },
-  });
-  assert.deepEqual(normalizeFleetSettingsDocument({ defaultTerminal: "auto" }), {
-    settings: { defaultTerminal: "auto", confirmSessionLaunch: true },
-    sources: { defaultTerminal: "user", confirmSessionLaunch: "built-in" },
-  });
+  for (const defaultTerminal of ["zellij", "herdr", "rex", "auto"] as const) {
+    assert.deepEqual(normalizeFleetSettingsDocument({ defaultTerminal }), {
+      settings: { ...DEFAULT_FLEET_SETTINGS, defaultTerminal },
+      sources: {
+        defaultTerminal: "user",
+        confirmSessionLaunch: "built-in",
+        launchTimeoutMs: "built-in",
+        debug: "built-in",
+      },
+    });
+  }
   assert.deepEqual(normalizeFleetSettingsDocument({}), {
     settings: DEFAULT_FLEET_SETTINGS,
-    sources: { defaultTerminal: "built-in", confirmSessionLaunch: "built-in" },
+    sources: {
+      defaultTerminal: "built-in",
+      confirmSessionLaunch: "built-in",
+      launchTimeoutMs: "built-in",
+      debug: "built-in",
+    },
   });
   for (const value of [
     null,
@@ -64,6 +95,11 @@ test("normalization accepts partial settings and rejects invalid owned values", 
     { defaultTerminal: "unknown" },
     { defaultTerminal: true },
     { confirmSessionLaunch: "yes" },
+    { debug: "on" },
+    { debug: 1 },
+    { launchTimeoutMs: 999 },
+    { launchTimeoutMs: 600_001 },
+    { launchTimeoutMs: "60000" },
   ]) {
     assert.equal(normalizeFleetSettingsDocument(value), undefined);
   }
@@ -79,14 +115,19 @@ test("updates preserve unknown fields and publish private JSON atomically", asyn
   const runtime = createFleetSettingsRuntime({ path: settingsPath });
   await runtime.reload();
   await runtime.update({ defaultTerminal: "ghostty" });
-  await runtime.update({ confirmSessionLaunch: false });
+  await runtime.update({ confirmSessionLaunch: false, debug: true });
+  assert.equal(runtime.get().settings.debug, true);
+  assert.equal(runtime.get().sources.debug, "user");
+  await runtime.update({ debug: false });
 
   assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
+    debug: false,
     confirmSessionLaunch: false,
     future: { retained: true },
     defaultTerminal: "ghostty",
   });
   assert.deepEqual(runtime.get().settings, {
+    ...DEFAULT_FLEET_SETTINGS,
     defaultTerminal: "ghostty",
     confirmSessionLaunch: false,
   });
@@ -166,6 +207,7 @@ test("concurrent updates serialize in call order and reload waits for pending pu
   releaseFirst();
   await Promise.all([first, second, reload, runtime.flush()]);
   assert.deepEqual(runtime.get().settings, {
+    ...DEFAULT_FLEET_SETTINGS,
     defaultTerminal: "ghostty",
     confirmSessionLaunch: false,
   });
