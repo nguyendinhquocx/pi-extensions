@@ -1,5 +1,22 @@
 # @narumitw/pi-fleet
 
+## 0.5.2
+
+### Patch Changes
+
+- Updated dependencies [ac1b1ba]
+  - @narumitw/pi-tui-kit@0.78.0
+
+## 0.5.1
+
+### Patch Changes
+
+- Updated dependencies [08f5831]
+- Updated dependencies [d8cb72e]
+- Updated dependencies [328daff]
+- Updated dependencies [2e8e72e]
+  - @narumitw/pi-tui-kit@0.77.0
+
 ## 0.5.0
 
 ### Minor Changes

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { checkpointGoalActiveTime, formatDuration, formatTokenCount, updateGoalUsage } from "./accounting.js";
+import { CompletionSummary } from "./completion-summary.js";
 import {
   findFinalAssistantMessage,
   formatError,
@@ -18,7 +19,7 @@ import {
   hasGoalContractPublication,
   hasInactiveGoalContextContract,
 } from "./goal-contract.js";
-import { appendGoalPromptMarker, extractContinuationMarker, extractGoalPromptMarker } from "./markers.js";
+import { appendGoalPromptMarker, extractGoalPromptMarker } from "./markers.js";
 import { type ActiveGoal, clearLegacyPersistedGoal, type SafetyPauseCause, serializeGoalState } from "./persistence.js";
 import { buildContinuePrompt, type GoalStatus } from "./prompts.js";
 import { nextToolFreeRepeatState, resetGoalSafetyEpoch } from "./safety.js";
@@ -37,6 +38,8 @@ export {
   GOAL_TOOL_NAMES,
   GOAL_WAIT_TOOL,
 } from "./tool-policy.js";
+
+export const CONTINUATION_MESSAGE = "pi-goal-continuation";
 
 export interface ContinuationTicket {
   goalId: string;
@@ -166,12 +169,13 @@ export interface GoalSettingsRuntimeSnapshot {
   activeGoal?: ActiveGoal;
   continuationIntent?: ContinuationTicket;
   continuationDelivery?: ContinuationTicket;
+  continuationDispatchGeneration?: number;
+  interruptedContinuation: boolean;
   goalRecovery?: GoalRecovery;
   budgetWrapUp?: BudgetWrapUp;
   pendingLengthRecovery?: GoalRecovery;
   guardAbortGoalId?: string;
   staleGoalToolCallsBlocked: boolean;
-  cancelledContinuationMarkers: [string, string][];
   terminalDetails?: GoalTerminalDetails;
 }
 
@@ -197,7 +201,6 @@ interface PendingNonGoalInput {
   resetSafetyEpoch: boolean;
 }
 
-const MAX_CANCELLED_CONTINUATION_PROMPTS = 20;
 const MAX_PENDING_GOAL_PROMPTS = 20;
 const MAX_PENDING_NON_GOAL_INPUTS = 20;
 const BUDGET_WRAP_UP_MESSAGE_TYPE = "goal-budget-wrap-up";
@@ -225,9 +228,11 @@ export class GoalRuntime {
   private goalStateSink?: (snapshot: GoalStateSnapshot) => void;
   private settingsStatePublications?: GoalStateSnapshot[];
   private settingsCommitEffects?: Array<() => void>;
+  readonly completionSummary = new CompletionSummary();
   readonly usageLimitRecovery: UsageLimitRecovery;
   completionStatusTimer?: NodeJS.Timeout;
   private continuationDispatchTimer?: NodeJS.Timeout;
+  private interruptedContinuation = false;
   private readonly goalWaitTimer = new GoalWaitTimer();
   private goalWaitDeadlineRetry?: {
     goalId: string;
@@ -248,6 +253,7 @@ export class GoalRuntime {
   agentRunToolAttempted = false;
   agentRunUsageLimitRetry?: UsageLimitScope;
   private agentRunResponseSeen = false;
+  private directResponseGoalId?: string;
   guardAbortGoalId?: string;
   staleGoalToolCallsBlocked = false;
   private readonly workflowMutex: WorkflowMutex;
@@ -258,8 +264,6 @@ export class GoalRuntime {
   pendingGoalPromptMarkers = new Map<string, PendingGoalPrompt>();
   claimedGoalPromptMarkers = new Map<string, string>();
   cancelledGoalPromptMarkers = new Map<string, string>();
-  cancelledContinuationMarkers = new Map<string, string>();
-  claimedContinuationMarkers = new Map<string, string>();
   pendingNonGoalInputs: PendingNonGoalInput[] = [];
   menuGeneration = 0;
   menuController = new AbortController();
@@ -445,11 +449,13 @@ export class GoalRuntime {
       toolAttempted: this.agentRunToolAttempted,
       usageLimitRetry: this.agentRunUsageLimitRetry,
     };
+    this.directResponseGoalId = undefined;
     this.clearAgentRun();
     return run;
   }
 
   clearAgentRun() {
+    this.interruptedContinuation = false;
     this.agentRunGoalId = undefined;
     this.agentRunOrigin = undefined;
     this.agentRunToolAttempted = false;
@@ -459,10 +465,6 @@ export class GoalRuntime {
 
   reclassifyAgentRunAsManual() {
     if (this.agentRunGoalId !== undefined) this.agentRunOrigin = "manual";
-  }
-
-  isAutomaticRunForGoal(goalId: string) {
-    return this.agentRunGoalId === goalId && this.agentRunOrigin === "automatic";
   }
 
   recordGoalUsage(
@@ -476,7 +478,7 @@ export class GoalRuntime {
   }
 
   requestContinuation(goal: ActiveGoal, usageLimitRetry?: UsageLimitScope) {
-    if (!this.ownsWorkflow(goal)) return false;
+    if (this.activeGoal !== goal || !this.ownsWorkflow(goal)) return false;
     if (goal.waiting || this.hasContinuationWorkForGoal(goal.id)) return false;
     const marker = continuationMarker(goal);
     this.continuationIntent = {
@@ -489,47 +491,63 @@ export class GoalRuntime {
     return true;
   }
 
+  ownsContinuation(ctx: StatusContext, ticket: ContinuationTicket) {
+    const goal = this.activeGoal;
+    return (
+      (!this.workflowSession || this.workflowSession === ctx.sessionManager) &&
+      goal?.id === ticket.goalId &&
+      goal.iteration === ticket.iteration &&
+      !goal.waiting &&
+      this.ownsWorkflow(goal)
+    );
+  }
+
+  canContinue(ctx: StatusContext, ticket: ContinuationTicket) {
+    if (!this.ownsContinuation(ctx, ticket)) return false;
+    if (!this.goalToolsAvailable()) {
+      this.pauseGoalForUnavailableTools(ctx, false);
+      return false;
+    }
+    const goal = this.activeGoal;
+    if (goal?.tokenBudget !== undefined && goal.tokensUsed < goal.tokenBudget) this.recordGoalUsage(goal, ctx);
+    return (
+      !this.limitActiveGoalForBudget(ctx, false) &&
+      !this.enforceAutomaticTurnLimit(ctx, false) &&
+      !this.enforceNoProgressLimit(ctx)
+    );
+  }
+
   dispatchContinuationIfSettled(ctx: StatusContext) {
     const intent = this.continuationIntent;
-    if (!this.ownsWorkflow() || (this.workflowSession && ctx.sessionManager !== this.workflowSession)) {
-      this.cancelContinuationWork();
-      return false;
-    }
     if (!intent) return false;
-    if (this.activeGoal?.status === "active" && !this.goalToolsAvailable()) {
-      this.pauseGoalForUnavailableTools(ctx);
-      return false;
-    }
-    if (
-      !this.activeGoal ||
-      this.activeGoal.id !== intent.goalId ||
-      this.activeGoal.status !== "active" ||
-      this.activeGoal.waiting
-    ) {
-      this.continuationIntent = undefined;
-      return false;
-    }
-    if (
-      this.limitActiveGoalForBudget(ctx, false) ||
-      this.enforceAutomaticTurnLimit(ctx, false) ||
-      this.enforceNoProgressLimit(ctx)
-    ) {
+    if (!this.canContinue(ctx, intent)) {
+      if (this.continuationIntent === intent) this.cancelContinuationWork();
       return false;
     }
     if (ctx.isIdle?.() !== true || hasPendingMessages(ctx)) return false;
+    if (this.continuationIntent !== intent || !this.ownsContinuation(ctx, intent)) return false;
 
     this.clearContinuationDispatchTimer();
     this.continuationIntent = undefined;
     this.continuationDelivery = intent;
     try {
-      this.pi.sendUserMessage(intent.prompt, { deliverAs: "followUp" });
+      const { goalId, iteration, marker } = intent;
+      this.pi.sendMessage(
+        {
+          customType: CONTINUATION_MESSAGE,
+          content: intent.prompt,
+          display: false,
+          details: { goalId, iteration, marker },
+        },
+        { triggerTurn: true, deliverAs: "followUp" },
+      );
       return true;
     } catch (error) {
-      if (this.continuationDelivery?.marker === intent.marker) {
+      if (this.continuationDelivery === intent) {
         this.continuationDelivery = undefined;
-      }
-      if (this.activeGoal?.id === intent.goalId && this.activeGoal.status === "active") {
-        this.continuationIntent = intent;
+        if (this.activeGoal && this.ownsContinuation(ctx, intent)) {
+          this.requestContinuation(this.activeGoal, intent.usageLimitRetry);
+        }
       }
       notifyWhenSessionAlive(ctx, `Goal prompt failed: ${formatError(error)}`, "error");
       return false;
@@ -888,27 +906,25 @@ export class GoalRuntime {
 
   recordAutomaticTurn(ctx: StatusContext, message: unknown) {
     const goal = this.activeGoal;
-    if (goal?.status !== "active") return false;
+    if (goal?.status !== "active" || this.agentRunGoalId !== goal.id || !this.ownsWorkflow(goal)) return false;
     const candidate = findFinalAssistantMessage([message]);
-    if (
-      this.agentRunGoalId === goal.id &&
-      candidate &&
-      candidate.stopReason !== "error" &&
-      candidate.stopReason !== "aborted"
-    ) {
+    if (!candidate || candidate.stopReason === "aborted") return false;
+    if (candidate.stopReason !== "error") {
       // A successful native response has recovered, even in a manual-origin run
       // or a tool loop that has not reached agent_end yet. Keep native ownership,
       // but retire the quota-policy scope before settings or model events run.
       if (this.goalRecovery?.goalId === goal.id) this.goalRecovery.usageLimitScope = undefined;
       this.agentRunUsageLimitRetry = undefined;
     }
-    if (!this.isAutomaticRunForGoal(goal.id)) return false;
-    if (candidate?.stopReason === "aborted") return false;
+    if (this.directResponseGoalId === goal.id) {
+      this.directResponseGoalId = undefined;
+      this.agentRunResponseSeen = true;
+      return false;
+    }
     const quotaRejected =
       this.agentRunUsageLimitRetry !== undefined &&
       !this.agentRunResponseSeen &&
       !this.agentRunToolAttempted &&
-      candidate &&
       isUsageLimitedGoalInterruption(candidate) &&
       (candidate.content ?? []).every((block) => block.type === "text" && block.text.trim() === "");
     this.agentRunResponseSeen = true;
@@ -918,10 +934,12 @@ export class GoalRuntime {
     }
     this.recordGoalUsage(goal, ctx);
     this.persistGoal(goal);
+    if (this.activeGoal !== goal || !this.ownsWorkflow(goal)) return false;
     this.updateStatus(ctx, goal);
+    if (this.activeGoal !== goal || !this.ownsWorkflow(goal)) return false;
     // Terminal errors need agent_end classification before a safety pause can
     // choose between usage_limited, blocked, or retryable cleanup.
-    if (candidate?.role === "assistant" && candidate.stopReason === "error") return false;
+    if (candidate.stopReason === "error") return false;
     return this.enforceAutomaticTurnLimit(ctx, true);
   }
 
@@ -987,10 +1005,13 @@ export class GoalRuntime {
   resetActiveSafetyEpoch(ctx: StatusContext) {
     const goal = this.activeGoal;
     if (goal?.status !== "active") return false;
-    this.activeGoal = resetGoalSafetyEpoch(goal);
+    const reset = resetGoalSafetyEpoch(goal);
+    this.activeGoal = reset;
+    this.directResponseGoalId = goal.id;
     this.reclassifyAgentRunAsManual();
-    this.persistGoal(this.activeGoal);
-    this.updateStatus(ctx, this.activeGoal);
+    this.persistGoal(reset);
+    if (this.activeGoal !== reset || !this.ownsWorkflow(reset)) return false;
+    this.updateStatus(ctx, reset);
     return true;
   }
 
@@ -1025,8 +1046,6 @@ export class GoalRuntime {
         return true;
       }
       if (!this.goalToolsAvailable()) return this.pauseGoalForUnavailableTools(ctx, false);
-      // A parallel tool batch can continue after accepting goal_wait. Preserve
-      // its arranged wake source and deadline instead of replacing that wait.
       if (goal.waiting) return true;
       const nativeRetry = recovery.kind === "provider_retry";
       const waitingGoal = this.enterGoalWait(ctx, goal.id, {
@@ -1062,10 +1081,10 @@ export class GoalRuntime {
   }
 
   clearSettledSafetyTracking() {
+    this.directResponseGoalId = undefined;
     this.guardAbortGoalId = undefined;
     this.pendingNonGoalInputs = [];
     this.claimedGoalPromptMarkers.clear();
-    this.claimedContinuationMarkers.clear();
     this.clearAgentRun();
   }
 
@@ -1088,11 +1107,10 @@ export class GoalRuntime {
     this.clearContinuationDispatchTimer();
     this.continuationIntent = undefined;
     this.continuationDelivery = undefined;
-    this.cancelledContinuationMarkers.clear();
-    this.claimedContinuationMarkers.clear();
   }
 
   clearPendingGoalPrompts() {
+    this.directResponseGoalId = undefined;
     this.pendingGoalPromptMarkers.clear();
     this.claimedGoalPromptMarkers.clear();
     this.cancelledGoalPromptMarkers.clear();
@@ -1155,13 +1173,15 @@ export class GoalRuntime {
   ) {
     if (this.activeGoal?.id !== goalId || !this.ownsWorkflow(this.activeGoal)) return false;
     const pending = this.rememberPendingGoalPrompt(goalId, prompt, resetSafetyEpoch);
-    const sent = await sendPrompt(this.pi, ctx, pending.prompt, isCurrent);
+    const delivery =
+      this.completionSummary.cancelPending() || (this.interruptedContinuation && ctx.isIdle?.() === false)
+        ? "steer"
+        : "followUp";
+    const sent = await sendPrompt(this.pi, ctx, pending.prompt, delivery, isCurrent);
     if (!sent || (isCurrent && !isCurrent()) || this.activeGoal?.id !== goalId || !this.ownsWorkflow(this.activeGoal)) {
       this.pendingGoalPromptMarkers.delete(pending.marker);
       return false;
     }
-    // A busy agent queues the prompt as a followUp, so before_agent_start cannot persist the
-    // contract until the current run ends; until then every request would append it at the tail.
     if (ctx.isIdle?.() === false) this.ensureGoalContextContract(ctx, this.activeGoal);
     return true;
   }
@@ -1169,21 +1189,19 @@ export class GoalRuntime {
   cancelContinuationWork() {
     this.usageLimitRecovery.cancel();
     this.clearContinuationDispatchTimer();
-    if (this.continuationDelivery) {
-      this.rememberCancelledContinuationMarker(this.continuationDelivery);
-    }
+    if (this.continuationDelivery) this.interruptedContinuation = true;
     this.continuationIntent = undefined;
     this.continuationDelivery = undefined;
   }
 
   scheduleContinuationDispatch(ctx: StatusContext, goalId: string) {
     this.clearContinuationDispatchTimer();
+    const intent = this.continuationIntent;
+    if (!intent || intent.goalId !== goalId) return;
     const generation = this.menuGeneration;
     this.continuationDispatchTimer = setTimeout(() => {
+      if (generation !== this.menuGeneration || this.continuationIntent !== intent) return;
       this.continuationDispatchTimer = undefined;
-      if (generation !== this.menuGeneration || this.activeGoal?.id !== goalId || !this.ownsWorkflow(this.activeGoal)) {
-        return;
-      }
       this.dispatchContinuationIfSettled(ctx);
     }, 0);
   }
@@ -1205,34 +1223,14 @@ export class GoalRuntime {
     return true;
   }
 
-  consumeCancelledContinuationPrompt(prompt: string) {
-    const marker = extractContinuationMarker(prompt);
+  hasOwnedPromptBoundary(prompt: string) {
+    const marker = extractGoalPromptMarker(prompt);
     if (!marker) return false;
-    const cancelledPrompt = this.cancelledContinuationMarkers.get(marker);
-    if (!cancelledPrompt || !preservesOwnedPromptAtTerminalBoundary(prompt, cancelledPrompt)) {
-      return false;
-    }
-    this.cancelledContinuationMarkers.delete(marker);
-    return true;
-  }
-
-  acceptOwnedInputBoundary(prompt: string) {
-    const fingerprint = inputFingerprint(prompt);
-    const goalMarker = extractGoalPromptMarker(prompt);
-    if (goalMarker) {
-      const pending = this.pendingGoalPromptMarkers.get(goalMarker);
-      if (pending && preservesOwnedPromptAtTerminalBoundary(prompt, pending.prompt)) return true;
-      if (this.claimedGoalPromptMarkers.get(goalMarker) === fingerprint) return true;
-    }
-    const continuationMarker = extractContinuationMarker(prompt);
-    if (!continuationMarker) return false;
-    if (
-      this.continuationDelivery?.marker === continuationMarker &&
-      preservesOwnedPromptAtTerminalBoundary(prompt, this.continuationDelivery.prompt)
-    ) {
-      return true;
-    }
-    return this.claimedContinuationMarkers.get(continuationMarker) === fingerprint;
+    const pending = this.pendingGoalPromptMarkers.get(marker);
+    return (
+      (pending !== undefined && preservesOwnedPromptAtTerminalBoundary(prompt, pending.prompt)) ||
+      this.claimedGoalPromptMarkers.get(marker) === inputFingerprint(prompt)
+    );
   }
 
   supersedeOwnedInputCollision(prompt: string) {
@@ -1246,37 +1244,6 @@ export class GoalRuntime {
       }
       this.claimedGoalPromptMarkers.delete(goalMarker);
     }
-    const continuationMarker = extractContinuationMarker(prompt);
-    if (!continuationMarker) return;
-    if (
-      (this.continuationDelivery?.marker === continuationMarker &&
-        !preservesOwnedPromptAtTerminalBoundary(prompt, this.continuationDelivery.prompt)) ||
-      this.continuationIntent?.marker === continuationMarker
-    ) {
-      this.cancelContinuationWork();
-    }
-    this.claimedContinuationMarkers.delete(continuationMarker);
-  }
-
-  hasOwnedPromptBoundary(prompt: string) {
-    const fingerprint = inputFingerprint(prompt);
-    const goalMarker = extractGoalPromptMarker(prompt);
-    if (goalMarker) {
-      const pending = this.pendingGoalPromptMarkers.get(goalMarker);
-      if (
-        (pending && preservesOwnedPromptAtTerminalBoundary(prompt, pending.prompt)) ||
-        this.claimedGoalPromptMarkers.get(goalMarker) === fingerprint
-      ) {
-        return true;
-      }
-    }
-    const continuationMarker = extractContinuationMarker(prompt);
-    if (!continuationMarker) return false;
-    return (
-      (this.continuationDelivery?.marker === continuationMarker &&
-        preservesOwnedPromptAtTerminalBoundary(prompt, this.continuationDelivery.prompt)) ||
-      this.claimedContinuationMarkers.get(continuationMarker) === fingerprint
-    );
   }
 
   consumeStaleOwnedGoalPrompt(prompt: string) {
@@ -1341,35 +1308,6 @@ export class GoalRuntime {
     return true;
   }
 
-  markContinuationStarted(prompt: string) {
-    const marker = extractContinuationMarker(prompt);
-    if (!marker) {
-      // A user, retry, or another extension started newer work. Cancel both an
-      // unsent intent and a delivery that may have lost the non-atomic idle race;
-      // the newer work's agent_end will record a fresh intent.
-      this.cancelContinuationWork();
-      return undefined;
-    }
-    const fingerprint = inputFingerprint(prompt);
-    if (this.continuationDelivery?.marker === marker) {
-      const delivery = this.continuationDelivery;
-      if (preservesOwnedPromptAtTerminalBoundary(prompt, delivery.prompt)) {
-        this.continuationDelivery = undefined;
-        this.rememberClaimedContinuationMarker(marker, prompt);
-        return { goalId: marker.split(":", 1)[0], usageLimitRetry: delivery.usageLimitRetry };
-      }
-    }
-    const cancelledPrompt = this.cancelledContinuationMarkers.get(marker);
-    if (
-      this.claimedContinuationMarkers.get(marker) === fingerprint ||
-      (cancelledPrompt && preservesOwnedPromptAtTerminalBoundary(prompt, cancelledPrompt))
-    ) {
-      return { goalId: marker.split(":", 1)[0], usageLimitRetry: undefined };
-    }
-    this.cancelContinuationWork();
-    return undefined;
-  }
-
   persistGoal(goal: ActiveGoal) {
     if (!isTerminalGoalStatus(goal.status) || this.terminalDetails?.goalId !== goal.id) {
       this.clearTerminalDetails();
@@ -1419,17 +1357,18 @@ export class GoalRuntime {
       activeGoal: this.activeGoal ? structuredClone(this.activeGoal) : undefined,
       continuationIntent: this.continuationIntent ? structuredClone(this.continuationIntent) : undefined,
       continuationDelivery: this.continuationDelivery ? structuredClone(this.continuationDelivery) : undefined,
+      continuationDispatchGeneration: this.continuationDispatchTimer ? this.menuGeneration : undefined,
+      interruptedContinuation: this.interruptedContinuation,
       goalRecovery: this.goalRecovery ? structuredClone(this.goalRecovery) : undefined,
       pendingLengthRecovery: this.pendingLengthRecovery ? structuredClone(this.pendingLengthRecovery) : undefined,
       budgetWrapUp: this.budgetWrapUp ? structuredClone(this.budgetWrapUp) : undefined,
       guardAbortGoalId: this.guardAbortGoalId,
       staleGoalToolCallsBlocked: this.staleGoalToolCallsBlocked,
-      cancelledContinuationMarkers: [...this.cancelledContinuationMarkers],
       terminalDetails: this.terminalDetails ? structuredClone(this.terminalDetails) : undefined,
     };
   }
 
-  restoreSettingsApplicationState(snapshot: GoalSettingsRuntimeSnapshot) {
+  restoreSettingsApplicationState(snapshot: GoalSettingsRuntimeSnapshot, ctx: StatusContext) {
     if (snapshot.activeGoal?.status === "active" && !this.acquireWorkflow()) {
       throw new Error("another workflow became active before Goal settings could roll back");
     }
@@ -1439,6 +1378,7 @@ export class GoalRuntime {
     this.continuationDelivery = snapshot.continuationDelivery
       ? structuredClone(snapshot.continuationDelivery)
       : undefined;
+    this.interruptedContinuation = snapshot.interruptedContinuation;
     this.goalRecovery = snapshot.goalRecovery ? structuredClone(snapshot.goalRecovery) : undefined;
     this.pendingLengthRecovery = snapshot.pendingLengthRecovery
       ? structuredClone(snapshot.pendingLengthRecovery)
@@ -1446,8 +1386,10 @@ export class GoalRuntime {
     this.budgetWrapUp = snapshot.budgetWrapUp ? structuredClone(snapshot.budgetWrapUp) : undefined;
     this.guardAbortGoalId = snapshot.guardAbortGoalId;
     this.staleGoalToolCallsBlocked = snapshot.staleGoalToolCallsBlocked;
-    this.cancelledContinuationMarkers = new Map(snapshot.cancelledContinuationMarkers);
     this.terminalDetails = snapshot.terminalDetails ? structuredClone(snapshot.terminalDetails) : undefined;
+    if (snapshot.continuationDispatchGeneration === this.menuGeneration && this.continuationIntent) {
+      this.scheduleContinuationDispatch(ctx, this.continuationIntent.goalId);
+    }
   }
 
   pauseGoalForUnavailableTools(ctx: StatusContext, abortTurn = true, recordUsage = true) {
@@ -1505,7 +1447,7 @@ export class GoalRuntime {
     return { marker, prompt: ownedPrompt };
   }
 
-  private consumePendingGoalPrompt(prompt: string) {
+  consumeOwnedGoalPrompt(prompt: string) {
     const marker = extractGoalPromptMarker(prompt);
     if (!marker) return undefined;
     const pending = this.pendingGoalPromptMarkers.get(marker);
@@ -1514,6 +1456,7 @@ export class GoalRuntime {
     }
     this.pendingGoalPromptMarkers.delete(marker);
     this.rememberClaimedGoalPromptMarker(marker, inputFingerprint(prompt));
+    this.directResponseGoalId = pending.goalId;
     return pending;
   }
 
@@ -1529,24 +1472,6 @@ export class GoalRuntime {
     if (this.claimedGoalPromptMarkers.size <= MAX_PENDING_GOAL_PROMPTS) return;
     const oldest = this.claimedGoalPromptMarkers.keys().next().value;
     if (oldest) this.claimedGoalPromptMarkers.delete(oldest);
-  }
-
-  private rememberClaimedContinuationMarker(marker: string, prompt: string) {
-    this.claimedContinuationMarkers.set(marker, inputFingerprint(prompt));
-    if (this.claimedContinuationMarkers.size <= MAX_CANCELLED_CONTINUATION_PROMPTS) return;
-    const oldest = this.claimedContinuationMarkers.keys().next().value;
-    if (oldest) this.claimedContinuationMarkers.delete(oldest);
-  }
-
-  consumeOwnedGoalPrompt(prompt: string) {
-    return this.consumePendingGoalPrompt(prompt);
-  }
-
-  private rememberCancelledContinuationMarker(ticket: ContinuationTicket) {
-    this.cancelledContinuationMarkers.set(ticket.marker, ticket.prompt);
-    if (this.cancelledContinuationMarkers.size <= MAX_CANCELLED_CONTINUATION_PROMPTS) return;
-    const oldest = this.cancelledContinuationMarkers.keys().next().value;
-    if (oldest) this.cancelledContinuationMarkers.delete(oldest);
   }
 }
 
@@ -1735,9 +1660,15 @@ function goalContractEntries(ctx: StatusContext) {
   };
 }
 
-async function sendPrompt(pi: ExtensionAPI, ctx: StatusContext, prompt: string, isCurrent?: () => boolean) {
+async function sendPrompt(
+  pi: ExtensionAPI,
+  ctx: StatusContext,
+  prompt: string,
+  deliverAs: "steer" | "followUp",
+  isCurrent?: () => boolean,
+) {
   try {
-    await pi.sendUserMessage(prompt, { deliverAs: "followUp" });
+    await pi.sendUserMessage(prompt, { deliverAs });
     return true;
   } catch (error) {
     if (!isCurrent || isCurrent()) {

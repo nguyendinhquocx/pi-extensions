@@ -1,5 +1,22 @@
 # @narumitw/pi-tui-kit
 
+## 0.78.0
+
+### Minor Changes
+
+- ac1b1ba: Let editor status views observe the command's idle transition when a run is unconfirmed. Progress and Subagents now count the first successful reply to a queued user message after manual compaction or tree navigation, while excluding runs already in preparation. When widget content is unchanged, replies on the new branch count even if they start or finish before navigation handlers return.
+
+## 0.77.0
+
+### Minor Changes
+
+- 08f5831: Add optional focus styles and keyboard adjustment matching to the Kit floating frame entry. BTW and floating document reviews share the same focus styling. BTW and Plan Mode share move and resize directions while keeping their existing shortcuts and position rules.
+- d8cb72e: Read a project text file in a searchable, read-only floating window with `/files open <path>` or by clicking a local Markdown link in a fullscreen message. Viewing a file does not queue context or change edit permissions. Dragging from inside a file window keeps selection and copying inside its borders.
+  
+  Floating document reviews leave space for the standard editor and footer when possible. In fullscreen mode, click a floating document review or the editor to switch focus. You can type and send prompts without closing the file viewer. Use the title bar to minimize, maximize, restore, or close the review. An accent-colored border and bold title show when the review has focus, as in Pi BTW. The optional `focusShortcut` is unbound by default. Set or clear it for file viewers under `/files` → Settings → Viewer focus shortcut.
+- 328daff: Share focus switching between floating BTW and document reviews through `@narumitw/pi-tui-kit/floating-focus`. Check mounted components by identity across nested containers and Pi runtime copies, including when Plan Mode returns focus after adjustment. Each window keeps its own shortcuts and sizing behavior.
+- 2e8e72e: Add `createPasteGuard()` at `@narumitw/pi-tui-kit/input-guard`. Floating document reviews, BTW, and Plan Mode now ignore shortcut sequences inside bracketed paste even when the markers arrive in fragments. The next key after a paste works normally.
+
 ## 0.76.0
 
 ### Minor Changes

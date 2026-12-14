@@ -12,7 +12,7 @@ Give Pi one objective to finish and verify.
 
 ## 📦 Install
 
-Requires Pi `0.80.6` or newer for the `agent_settled` lifecycle event.
+Requires Pi `0.80.6` or newer.
 
 ```bash
 pi install npm:@narumitw/pi-goal
@@ -44,6 +44,14 @@ Give Pi the objective and the checks you want it to run. For example:
 
 Review progress with `/goal` in the TUI. Check the evidence behind `goal_complete`: the summary alone cannot prove the work is done.
 
+Automatic continuations and wait deadlines send the model a hidden Goal message.
+They do not add a user prompt to the session or trigger the `input` hook.
+Starting, editing, or explicitly resuming a Goal still uses the normal prompt path.
+
+**The final assistant report after `goal_complete` can incur charges outside the Goal budget.**
+To stop immediately instead, turn off **Completion summary** in `/goal` → **Settings…**.
+You can also [choose a Markdown template](./docs/settings.md#completion-summary).
+
 - [Command syntax](./src/command.ts) and [tool parameters](./src/tools.ts)
 - [Settings and usage-limit recovery](./docs/settings.md)
 - [Continuation and downgrade constraints](./docs/continuation-lifecycle.md)
@@ -51,7 +59,7 @@ Review progress with `/goal` in the TUI. Check the evidence behind `goal_complet
 ## 💰 Cost and token budgets
 
 Starting a Goal, editing an active Goal, or resuming can incur charges.
-For tighter control, lower the response limit (`continuationLimits.automaticTurns`) or set a token budget with `/goal --tokens`.
+For tighter control, lower the [automatic-work limit](./docs/settings.md#automatic-work-limit) or set a token budget with `/goal --tokens`.
 Be careful with **Unlimited**: tool loops can consume many tokens.
 
 **Neither limit is a spending cap.** The provider reports usage when a call finishes, so the final call can exceed the token budget.
@@ -63,9 +71,12 @@ When checking [token accounting](./src/accounting.ts), avoid double-counting: `r
 
 ## ⏳ External waiting
 
-Arrange a wake message before calling `goal_wait`.
-Call it alone: Pi only guarantees early termination when every tool result in the batch requests it.
+Arrange a wake message before calling `goal_wait` instead of repeatedly sleeping or polling logs.
+Call `goal_wait` alone, after the tool that arranges the wake-up has finished.
+For long jobs, [set a longer deadline or turn it off](./docs/settings.md#default-wait-deadline).
 Pi does not identify the sending extension, so check the external state again after a wake-up.
+
+In Codemode, have the model call `goal_wait`, `goal_complete`, and `goal_blocked` directly, not from a script.
 
 A Goal can wait indefinitely after a provider error.
 Fix authentication, permissions, or invalid input before waking the Goal: a follow-up can repeat the failure and incur another charge.
@@ -77,7 +88,6 @@ Pi has separate settings for provider retries and compaction recovery.
 
 ## 🤝 Workflow coexistence
 
-Goal works on its own.
 For guaranteed coexistence with Plan mode, use `@narumitw/pi-goal` `0.53.0` or newer and `@narumitw/pi-plan-mode` `0.52.0` or newer on the [Pi runtime verified for Workflow Mutex v1](https://github.com/narumiruna/pi-extensions/blob/main/docs/api/workflow-mutex-v1.md#required-pi-behavior).
 
 All participants must use v1 and share the same event bus and session manager.
