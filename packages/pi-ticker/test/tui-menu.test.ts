@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import {
   type Component,
+  getKeybindings,
   Key,
   KeybindingsManager,
   matchesKey,
   setKeybindings,
   TUI_KEYBINDINGS,
+  TuiAltScreen,
   visibleWidth,
 } from "@earendil-works/pi-tui";
-import { createTuiHarness } from "@narumitw/pi-tui-kit/testing";
+import type { CustomInteractionComponent } from "@narumitw/pi-tui-kit";
+import { createTuiHarness, FullscreenTerminal } from "@narumitw/pi-tui-kit/testing";
 import { test, vi } from "vitest";
 import type { TickerMenuOptions } from "../src/menu.js";
 import { showTickerTuiMenu } from "../src/tui-menu.js";
@@ -592,3 +595,50 @@ function shiftedNavigationKeybindings(): Pick<KeybindingsManager, "matches" | "g
     },
   };
 }
+
+test.each([
+  { search: "shift+down" as const, reorders: false },
+  { search: "ctrl+f" as const, reorders: true },
+])("fullscreen host search on $search decides whether shift+down reorders", async ({ search, reorders }) => {
+  const previous = getKeybindings();
+  const keybindings = new KeybindingsManager(TUI_KEYBINDINGS, { "tui.altScreen.search": search });
+  setKeybindings(keybindings);
+  const terminal = new FullscreenTerminal();
+  const host = new TuiAltScreen(terminal);
+  const mounted = Promise.withResolvers<CustomInteractionComponent>();
+  const ctx = {
+    mode: "tui",
+    hasUI: true,
+    ui: {
+      notify() {},
+      custom: async (factory: (...args: unknown[]) => Promise<CustomInteractionComponent>) => {
+        const closed = Promise.withResolvers<unknown>();
+        const theme = { fg: (_color: string, text: string) => text };
+        const component = await factory(host, theme, keybindings, closed.resolve);
+        const handle = host.showOverlay(component);
+        mounted.resolve(component);
+        return closed.promise.finally(() => handle.hide());
+      },
+    },
+  } as unknown as ExtensionCommandContext;
+  host.start();
+  const state = createOptions(["NVDA", "AAPL"]);
+  const running = showTickerTuiMenu(ctx, state.options);
+  try {
+    const component = await Promise.race([mounted.promise, running]);
+    assert.ok(component, "Ticker menu closed before mounting");
+    assert.equal(host.getFocusedComponent(), component);
+    const hints = component.render(100).at(-1);
+    assert.ok(hints);
+    assert.equal(hints.includes("shift+down move down"), reorders);
+    terminal.input(SHIFT_DOWN);
+    assert.equal(host.getFocusedComponent() === component, reorders);
+    await component.waitForPending?.();
+    assert.deepEqual(state.symbols, reorders ? ["AAPL", "NVDA"] : ["NVDA", "AAPL"]);
+  } finally {
+    state.controller.abort();
+    await running;
+    host.stop({ preserveScreen: true });
+    setKeybindings(previous);
+  }
+});
