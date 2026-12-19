@@ -1,11 +1,19 @@
 # @narumitw/pi-fleet
 
+## 0.5.4
+
+### Patch Changes
+
+- Accept tmux development versions such as `next-3.9` when launching sessions and checking terminal availability. ([#2315](https://github.com/narumiruna/pi-extensions/pull/2315) by [@narumiruna](https://github.com/narumiruna))
+- Updated dependencies
+  - [@narumitw/pi-tui-kit@0.79.1](https://github.com/narumiruna/pi-extensions/blob/main/packages/pi-tui-kit/CHANGELOG.md#0791)
+
 ## 0.5.3
 
 ### Patch Changes
 
-- Updated dependencies ([#2292](https://github.com/narumiruna/pi-extensions/pull/2292) by [@mvanhorn](https://github.com/mvanhorn); [#2296](https://github.com/narumiruna/pi-extensions/pull/2296) by [@narumiruna](https://github.com/narumiruna))
-  - @narumitw/pi-tui-kit@0.79.0
+- Updated dependencies
+  - [@narumitw/pi-tui-kit@0.79.0](https://github.com/narumiruna/pi-extensions/blob/main/packages/pi-tui-kit/CHANGELOG.md#0790)
 
 ## 0.5.2
 

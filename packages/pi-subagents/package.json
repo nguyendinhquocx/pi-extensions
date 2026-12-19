@@ -1,6 +1,6 @@
 {
   "name": "@narumitw/pi-subagents",
-  "version": "4.3.2",
+  "version": "4.3.3",
   "description": "Subagent jobs with asynchronous main-agent messaging for Pi.",
   "type": "module",
   "license": "MIT",
@@ -40,12 +40,12 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.9.0",
-    "@earendil-works/pi-coding-agent": "1.9.0",
-    "@earendil-works/pi-tui": "1.9.0",
-    "@types/node": "26.6.11",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
+    "@types/node": "26.6.12",
     "esbuild": "0.28.2",
-    "typebox": "1.4.8",
+    "typebox": "1.4.9",
     "typescript": "7.0.2"
   },
   "repository": {
@@ -54,7 +54,7 @@
     "directory": "packages/pi-subagents"
   },
   "dependencies": {
-    "@narumitw/pi-tui-kit": "^0.79.0",
-    "ignore": "^7.0.17"
+    "@narumitw/pi-tui-kit": "^0.79.1",
+    "ignore": "^7.0.18"
   }
 }

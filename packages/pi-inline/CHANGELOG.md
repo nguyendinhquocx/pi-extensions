@@ -1,5 +1,11 @@
 # @narumitw/pi-inline
 
+## 0.14.0
+
+### Minor Changes
+
+- Remove the formatting hint from the system prompt and the Prompt Hint controls from `/inline`. Existing `promptHintEnabled` and `promptHintText` settings are ignored and left unchanged. Badges and file links still render in the terminal. ([#2320](https://github.com/narumiruna/pi-extensions/pull/2320) by [@narumiruna](https://github.com/narumiruna))
+
 ## 0.13.1
 
 ### Patch Changes
@@ -16,8 +22,8 @@
 
 ### Patch Changes
 
-- Updated dependencies ([#2292](https://github.com/narumiruna/pi-extensions/pull/2292) by [@mvanhorn](https://github.com/mvanhorn); [#2296](https://github.com/narumiruna/pi-extensions/pull/2296) by [@narumiruna](https://github.com/narumiruna))
-  - @narumitw/pi-tui-kit@0.79.0
+- Updated dependencies
+  - [@narumitw/pi-tui-kit@0.79.0](https://github.com/narumiruna/pi-extensions/blob/main/packages/pi-tui-kit/CHANGELOG.md#0790)
 
 ## 0.12.0
 
