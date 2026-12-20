@@ -1,5 +1,5 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import type { MenuDefinition } from "@narumitw/pi-tui-kit";
+import type { MenuDefinition, RunEditorOptions } from "@narumitw/pi-tui-kit";
 import type { FleetSnapshot, SpawnSessionInput } from "./fleet-controller.js";
 import type { FleetSettingsPatch, FleetSettingsState } from "./settings.js";
 import { FLEET_TERMINALS, type FleetTerminalPreference, terminalPreferenceLabel } from "./terminal.js";
@@ -27,22 +27,24 @@ export interface FleetMenuSource {
 }
 
 type Screen =
-  | "main"
-  | "join"
-  | "sessions"
-  | "invite"
-  | "requestPolicy"
-  | "settings"
-  | "settingsInvalid"
-  | "status"
-  | "help"
-  | "leave";
+  "main" | "join" | "sessions" | "invite" | "requestPolicy" | "settings" | "settingsInvalid" | "status" | "leave";
 type Action =
   "spawn" | "start" | "join" | "send" | "setTerminal" | "setConfirmation" | "setDebug" | "setPolicy" | "leave";
 
 const DIRECTION_OPTIONS = ["Right", "Down", "Left", "Up"] as const;
 
-export function createFleetMenu(source: FleetMenuSource) {
+export function createFleetMenu(
+  source: FleetMenuSource,
+  editor: Pick<RunEditorOptions, "externalEditorCommand" | "isCurrent" | "handoff"> = {},
+) {
+  async function edit(ctx: ExtensionCommandContext, signal: AbortSignal, title: string, hint: string) {
+    if (ctx.mode === "rpc") return (await ctx.ui.input(title, hint, { signal })) ?? { kind: "stay" as const };
+    const { runEditor } = await import("@narumitw/pi-tui-kit");
+    const result = await runEditor(ctx, { ...editor, title: `${title} · ${hint}`, signal });
+    if (signal.aborted || editor.isCurrent?.() === false) return { kind: "close" as const };
+    if (result.kind === "submitted") return result.value;
+    return { kind: result.kind === "closed" && result.reason === "back" ? "stay" : "close" } as const;
+  }
   const getState = ({ signal }: { signal?: AbortSignal } = {}) => source.snapshot(signal);
   const menu: MenuDefinition<FleetMenuState, Screen, Action> = {
     start: "main",
@@ -133,7 +135,7 @@ export function createFleetMenu(source: FleetMenuSource) {
             id: "debug",
             label: "Debug mode",
             description:
-              "Write to pi-fleet.log and enable pi_fleet_debug. Changes apply on /reload or next session start.",
+              "Write to pi-fleet.log and enable fleet_debug. Changes apply on /reload or next session start.",
             currentValue: state.settings.debug ? "On" : "Off",
             values: ["Off", "On"],
             action: "setDebug",
@@ -171,18 +173,6 @@ export function createFleetMenu(source: FleetMenuSource) {
             ],
         hint: "back",
       }),
-      help: () => ({
-        kind: "detail",
-        title: "Pi Fleet help",
-        lines: [
-          "Pi Fleet connects explicit sessions owned by one OS user.",
-          "New Pi session creates a separate process in a terminal split and preserves the parent.",
-          "Automatic selection prefers tmux, then Zellij 0.44+, Herdr 0.9.5+, Rex 1.0.1+, and Ghostty 1.3+ on macOS.",
-          "Notify messages do not start turns, requests require recipient permission, and replies do not auto-trigger another turn.",
-          "Groups, invites, peer state, and message deduplication are ephemeral.",
-        ],
-        hint: "back",
-      }),
       leave: ({ state }) => ({
         kind: "review",
         title: "Leave Pi Fleet group?",
@@ -205,19 +195,39 @@ export function createFleetMenu(source: FleetMenuSource) {
           { signal },
         );
         if (!directionChoice || signal.aborted) return { kind: "stay" };
-        const task = await ctx.ui.input("Optional first task", "Submit an empty value for an idle child session", {
+        const task = await edit(ctx, signal, "Optional first task", "Submit an empty value for an idle child session");
+        if (typeof task !== "string") return task;
+        if (signal.aborted) return { kind: "stay" };
+        const input = {
+          direction: directionChoice.toLowerCase() as SpawnSessionInput["direction"],
+          ...(task ? { task } : {}),
+        };
+        const { runTask } = await import("@narumitw/pi-tui-kit");
+        let launched = false;
+        let partial = false;
+        const result = await runTask(ctx, {
+          label: "Launching",
           signal,
-        });
-        if (task === undefined || signal.aborted) return { kind: "stay" };
-        await source.spawn(
-          ctx,
-          {
-            direction: directionChoice.toLowerCase() as SpawnSessionInput["direction"],
-            ...(task ? { task } : {}),
+          isCurrent: editor.isCurrent,
+          onError: () => undefined,
+          task: async ({ signal }) => {
+            try {
+              await source.spawn(ctx, input, signal);
+              launched = true;
+            } catch (error) {
+              const { isTerminalLaunchError } = await import("./launch-runtime.js");
+              partial = isTerminalLaunchError(error) && error.splitCreated;
+              throw error;
+            }
           },
-          signal,
-        );
-        return { kind: "close" };
+        });
+        if (signal.aborted || editor.isCurrent?.() === false) return { kind: "close" };
+        if (result.kind === "error") throw result.error;
+        if (result.kind === "cancelled" && partial) {
+          const delivery = task ? " The child may have received the first task." : "";
+          ctx.ui.notify(`A child split may still be open.${delivery} Check the split before retrying.`, "warning");
+        }
+        return { kind: result.kind === "cancelled" && !launched ? "stay" : "close" };
       },
       start: async ({ ctx, signal }) => {
         const confirmed = await ctx.ui.confirm(
@@ -257,7 +267,8 @@ export function createFleetMenu(source: FleetMenuSource) {
           { signal },
         );
         if (!modeLabel || signal.aborted) return { kind: "stay" };
-        const text = await ctx.ui.input("Message", "Type a bounded message", { signal });
+        const text = await edit(ctx, signal, "Message", "Type a bounded message");
+        if (typeof text !== "string") return text;
         if (!text || signal.aborted) return { kind: "stay" };
         await source.send(
           ctx,
@@ -322,11 +333,14 @@ export function createFleetMenu(source: FleetMenuSource) {
 export async function showFleetMenu(
   ctx: ExtensionCommandContext,
   source: FleetMenuSource,
-  ownership: { signal: AbortSignal; isCurrent(): boolean },
+  ownership: { signal: AbortSignal; isCurrent(): boolean } & Pick<
+    RunEditorOptions,
+    "externalEditorCommand" | "handoff"
+  >,
 ): Promise<void> {
   const { runMenu } = await import("@narumitw/pi-tui-kit");
   if (ownership.signal.aborted || !ownership.isCurrent()) return;
-  const controller = createFleetMenu(source);
+  const controller = createFleetMenu(source, ownership);
   await runMenu(ctx, controller.menu, {
     getState: controller.getState,
     signal: ownership.signal,
@@ -388,13 +402,11 @@ function mainScreen(state: FleetMenuState) {
           id: "spawn",
           label: "New Pi session…",
           action: "spawn" as const,
-          busyLabel: "Launching",
         },
         { id: "join", label: "Join with invite", to: "join" as const },
         { id: "start", label: "Start local group", action: "start" as const },
         settingsMenuItem(state),
         { id: "status", label: "Status", to: "status" as const },
-        { id: "help", label: "Help", to: "help" as const },
       ],
       hint: "close" as const,
     };
@@ -411,7 +423,6 @@ function mainScreen(state: FleetMenuState) {
         id: "spawn",
         label: "New Pi session…",
         action: "spawn" as const,
-        busyLabel: "Launching",
       },
       { id: "send", label: "Send message", action: "send" as const },
       { id: "sessions", label: "Sessions", to: "sessions" as const },
@@ -419,7 +430,6 @@ function mainScreen(state: FleetMenuState) {
       { id: "policy", label: "Request policy", to: "requestPolicy" as const },
       settingsMenuItem(state),
       { id: "status", label: "Status", to: "status" as const },
-      { id: "help", label: "Help", to: "help" as const },
       { id: "leave", label: "Leave group…", to: "leave" as const },
     ],
     hint: "close" as const,

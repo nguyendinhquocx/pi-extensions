@@ -58,8 +58,8 @@ async function setup(options: { document?: unknown; mode?: ExtensionContext["mod
   createImagegenExtension({ request, menu, ...options.overrides })(api);
   const context = createMockContext({ cwd: root, mode: options.mode ?? "tui" });
   const ctx = context.ctx as ExtensionCommandContext;
-  const emit = async (type: "session_start" | "session_shutdown", target: ExtensionContext = ctx) => {
-    for (const handler of mock.events.get(type) ?? []) await handler({ type, reason: "quit" }, target);
+  const emit = async (type: "session_start" | "session_shutdown", target: ExtensionContext = ctx, reason = "quit") => {
+    for (const handler of mock.events.get(type) ?? []) await handler({ type, reason }, target);
   };
   const command = (args = "") => {
     const registered = mock.commands.get("codex-imagegen");
@@ -67,8 +67,13 @@ async function setup(options: { document?: unknown; mode?: ExtensionContext["mod
     return registered.handler(args, ctx);
   };
   const tool = () => mock.tools.at(-1) as unknown as ToolDefinition;
-  const execute = (params = { prompt: "A small red cube", path: "output/image" }, signal?: AbortSignal) =>
-    tool().execute("image-call", params, signal, undefined, ctx as never);
+  const execute = (
+    params: { prompt: string; path: string; referencedImagePaths?: string[]; numLastImagesToInclude?: number } = {
+      prompt: "A small red cube",
+      path: "output/image",
+    },
+    signal?: AbortSignal,
+  ) => tool().execute("image-call", params, signal, undefined, ctx as never);
   const getOwner = async () => {
     await command();
     if (!owner) throw new Error("Missing menu owner");
@@ -97,7 +102,8 @@ it("keeps the factory tool hidden and enables it on session start without resolv
   expect(h.commands.get("codex-imagegen")?.description).toBe("Generate images and manage Codex image settings");
   expect(h.tool().description).toContain("through the Codex image endpoint");
   expect(h.tool().description).not.toMatch(/experimental/i);
-  expect(h.tool().description).toContain("Consumes account quota. No automatic retries. Image editing is unsupported.");
+  expect(h.tool().description).toContain("Consumes account quota. No automatic retries.");
+  expect(h.tool().description).toMatch(/referencedImagePaths.*numLastImagesToInclude.*Never combine/);
   expect(h.tool().exposure).toBe("hidden");
   expect(h.request).not.toHaveBeenCalled();
   await expect(fs.stat(h.agentDir)).rejects.toMatchObject({ code: "ENOENT" });
@@ -163,6 +169,65 @@ it("writes original bytes to the exact session-relative path with default-enable
   expect(result.content[1]).toMatchObject({ type: "image", mimeType: "image/webp", data: IMAGE });
   expect(h.request.mock.calls[0]?.[1]).toEqual({ prompt: "  unmodified prompt  ", transparentBackground: false });
   expect(h.statuses.get("codex-imagegen")).toBeUndefined();
+  await h.emit("session_shutdown");
+});
+
+it("requires upload opt-in even for existing tool users and respects Pi's image block", async () => {
+  const h = await setup({ document: { toolEnabled: true } });
+  await h.emit("session_start");
+  const args = { prompt: "edit", path: "new/result.png" };
+  const local = { ...args, referencedImagePaths: ["missing.png"] };
+  const recent = { ...args, numLastImagesToInclude: 1 };
+  for (const call of [local, recent]) await expect(h.execute(call)).rejects.toThrow("Image uploads are disabled");
+  const owner = await h.getOwner();
+  await owner.saveSettings({ allowImageUploads: true });
+  expect(JSON.parse(await fs.readFile(owner.settingsPath, "utf8")).allowImageUploads).toBe(true);
+  h.nativeSettings.images.blockImages = true;
+  for (const call of [local, recent]) await expect(h.execute(call)).rejects.toThrow("Image uploads are disabled");
+  expect(h.request).not.toHaveBeenCalled();
+  await expect(fs.stat(join(h.root, "new"))).rejects.toMatchObject({ code: "ENOENT" });
+  await h.execute(args);
+  expect(h.request).toHaveBeenCalledTimes(1);
+  await h.emit("session_shutdown");
+});
+
+it("rejects ambiguous or invalid references without falling back to generation", async () => {
+  const h = await setup({ document: { allowImageUploads: true } });
+  await h.emit("session_start");
+  const path = join(h.root, "keep.png");
+  await fs.writeFile(path, "not an image");
+  for (const refs of [
+    { referencedImagePaths: [path], numLastImagesToInclude: 1 },
+    ...[[], [""], ["  "], [42], null, Array(6).fill("x"), ["missing.png"], [path], [h.root]].map(
+      (referencedImagePaths) => ({ referencedImagePaths }),
+    ),
+    ...[0, -1, 1.5, 6, NaN, null, "1"].map((numLastImagesToInclude) => ({ numLastImagesToInclude })),
+  ]) {
+    await expect(h.execute({ prompt: "edit", path, ...refs } as never)).rejects.toThrow();
+  }
+  expect(h.request).not.toHaveBeenCalled();
+  expect(await fs.readFile(path, "utf8")).toBe("not an image");
+  await h.emit("session_shutdown");
+});
+
+it("validates all local references before HTTP and keeps the captured paths and destination separate", async () => {
+  const h = await setup({ document: { allowImageUploads: true } });
+  await h.emit("session_start");
+  const original = join(h.root, "source.jpg");
+  await fs.writeFile(original, Buffer.from(IMAGE, "base64"));
+  const referencedImagePaths = ["source.jpg", original];
+  const params = { prompt: "compose", path: "output/result", referencedImagePaths };
+  await expect(h.execute({ ...params, referencedImagePaths: [original, "missing.png"] })).rejects.toThrow();
+  expect(h.request).not.toHaveBeenCalled();
+  const task = h.execute(params);
+  referencedImagePaths[0] = "missing.png";
+  await task;
+  expect(h.request.mock.calls[0]?.[1]).toEqual({
+    prompt: "compose",
+    transparentBackground: false,
+    images: Array(2).fill({ mimeType: "image/webp", data: IMAGE }),
+  });
+  expect(await fs.readFile(join(h.root, params.path))).toEqual(Buffer.from(IMAGE, "base64"));
   await h.emit("session_shutdown");
 });
 
@@ -362,6 +427,84 @@ it("aborts a running request on session shutdown, releases busy state, and clear
   expect(h.statuses.get("other-extension")).toBe("untouched");
   await h.emit("session_shutdown");
 });
+
+it.each(["shutdown", "reload", "replacement", "disposed SDK"])(
+  "settles the mounted prompt and its watcher on %s",
+  async (end) => {
+    const { createTuiHarness } = await import("@narumitw/pi-tui-kit/testing");
+    const { showImagegenMenu } = await import("../src/menu.js");
+    const tui = createTuiHarness();
+    const h = await setup({ overrides: { menu: showImagegenMenu } });
+    h.ctx.ui.custom = tui.custom;
+    const next = createMockContext({ cwd: h.root, mode: "tui" }).ctx as ExtensionContext;
+    const clear = vi.spyOn(globalThis, "clearInterval");
+    const interval = vi.spyOn(globalThis, "setInterval");
+    await h.emit("session_start");
+    const running = h.command();
+    await tui.waitForOpen();
+    tui.send("\r");
+    await tui.waitForOpen();
+    expect(tui.render().join("\n")).toContain("quota");
+    tui.type("do not publish");
+    const index = interval.mock.calls.findIndex(([, ms]) => ms === 100);
+    expect(index).toBeGreaterThanOrEqual(0);
+    if (end === "disposed SDK") {
+      Object.defineProperty(h.ctx, "sessionManager", {
+        get() {
+          throw new Error("retired");
+        },
+      });
+    } else if (end === "replacement") await h.emit("session_start", next);
+    else if (end === "reload") await h.emit("session_start");
+    else await h.emit("session_shutdown");
+    await running;
+    expect(clear).toHaveBeenCalledWith(interval.mock.results[index].value);
+    tui.send("\r");
+    expect(tui.openCount).toBe(2);
+    expect(h.request).not.toHaveBeenCalled();
+    expect(h.notifications).toEqual([]);
+    expect(h.sentMessages).toEqual([]);
+    if (end === "reload") await h.emit("session_shutdown");
+    if (end === "replacement") await h.emit("session_shutdown", next);
+  },
+);
+
+it.each(["reload", "quit then reload", "replacement then reload"])(
+  "keeps terminal retirement final during %s",
+  async (end) => {
+    const { createTuiHarness } = await import("@narumitw/pi-tui-kit/testing");
+    const { KeybindingsManager, TUI_KEYBINDINGS } = await import("@earendil-works/pi-tui");
+    const { showImagegenMenu } = await import("../src/menu.js");
+    const keybindings = new KeybindingsManager({
+      ...TUI_KEYBINDINGS,
+      "app.editor.external": { defaultKeys: "ctrl+g" },
+    });
+    const tui = createTuiHarness({ keybindings });
+    const start = vi.fn();
+    const stop = vi.fn();
+    const h = await setup({ overrides: { menu: showImagegenMenu } });
+    Object.assign(h.nativeSettings, { externalEditor: `"${process.execPath}" -e "process.exit(1)"` });
+    h.ctx.ui.custom = (factory, options) =>
+      tui.custom((host, ...rest) => factory(Object.assign(host, { start, stop }), ...rest), options);
+    await h.emit("session_start");
+    const running = h.command();
+    await tui.waitForOpen();
+    tui.send("\r");
+    await tui.waitForOpen();
+    tui.send("\x07");
+    expect(stop).toHaveBeenCalledOnce();
+    const first =
+      end === "quit then reload"
+        ? h.emit("session_shutdown")
+        : end === "replacement then reload"
+          ? h.emit("session_start")
+          : undefined;
+    await Promise.all([first, h.emit("session_shutdown", h.ctx, "reload"), running]);
+    expect(start).toHaveBeenCalledTimes(end === "reload" ? 1 : 0);
+    expect(h.request).not.toHaveBeenCalled();
+    expect(tui.openCount).toBe(2);
+  },
+);
 
 it("replaces headless sessions by manager identity even when they share the no-op UI", async () => {
   const h = await setup({ document: { toolEnabled: true }, mode: "print" });

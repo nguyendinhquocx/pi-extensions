@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, writeFileSync } from "node:fs";
+import type { EditorHandoff } from "@narumitw/pi-tui-kit";
 import { test, vi } from "vitest";
 import { createMockContext, createMockPi } from "../../../test/support.js";
 import { FleetController, type FleetControllerDependencies } from "../src/fleet-controller.js";
@@ -14,12 +15,15 @@ function dependencies(): FleetControllerDependencies {
       start: async () => undefined,
       stop: async () => undefined,
       listPeers: async () => [],
+      getLaunchId: async () => assert.fail("unexpected launch lookup"),
+      waitForIdle: async () => assert.fail("unexpected wait"),
+      requestShutdown: async () => assert.fail("unexpected shutdown"),
       send: async () => ({ accepted: true, duplicate: false }),
       setAcceptsRequests: (value) => {
         options.peer.acceptsRequests = value;
       },
       get peerDescription() {
-        return { ...options.peer, endpointId: "a".repeat(24) };
+        return { ...options.peer, idle: true, endpointId: "a".repeat(24) };
       },
       endpointManifest: {
         directory: "/tmp/pi-fleet-test",
@@ -79,7 +83,7 @@ test("extension registers its command, tools, renderer, and lifecycle without fa
   assert.ok(mock.commands.get("fleet"));
   assert.deepEqual(
     mock.tools.map(({ name }) => name),
-    ["session_spawn", "session_bus"],
+    ["fleet_new", "fleet_list", "fleet_send", "fleet_kill", "fleet_wait"],
   );
   assert.ok(mock.messageRenderers.get("pi-fleet-message"));
   assert.equal(menuLoads, 0);
@@ -89,6 +93,36 @@ test("extension registers its command, tools, renderer, and lifecycle without fa
   assert.equal(settings.calls.reload, 1);
   await emit(mock, "session_shutdown", { reason: "quit" }, context.ctx);
   assert.equal(settings.calls.flush, 1);
+});
+
+test("quit during reload retires the Fleet editor and waits for cleanup", async () => {
+  const mock = createMockPi();
+  const gate = Promise.withResolvers<void>();
+  let handoff: EditorHandoff | undefined;
+  createPiFleetExtension({
+    controllerDependencies: dependencies(),
+    settingsRuntime: memorySettingsRuntime(),
+    loadMenu: async () => ({
+      showFleetMenu: async (_ctx, _source, owner) => {
+        handoff = owner.handoff;
+        assert.ok(handoff);
+        handoff.pending = gate.promise;
+      },
+    }),
+  })(mock.pi);
+  const { ctx } = createMockContext({ mode: "tui" });
+  await emit(mock, "session_start", { reason: "startup" }, ctx);
+  await mock.commands.get("fleet")?.handler("", ctx);
+  assert.ok(handoff);
+  const reload = emit(mock, "session_shutdown", { reason: "reload" }, ctx);
+  await emit(mock, "session_shutdown", { reason: "quit" }, createMockContext().ctx);
+  assert.notEqual(handoff.retired, true);
+  const quit = emit(mock, "session_shutdown", { reason: "quit" }, ctx);
+  const early = await Promise.race([quit.then(() => true), new Promise((resolve) => setImmediate(resolve, false))]);
+  gate.resolve();
+  await Promise.all([reload, quit]);
+  assert.equal(handoff.retired, true);
+  assert.equal(early, false);
 });
 
 test("fleet menu loads on demand, caches success, retries failure, and suppresses stale loads", async () => {
@@ -178,7 +212,7 @@ test.for(["json", "print"] as const)("saved Debug mode stays unavailable in %s m
   await emit(mock, "session_start", { reason: "startup" }, ctx);
   await emit(mock, "session_shutdown", { reason: "quit" }, ctx);
   assert.deepEqual(records(), []);
-  assert.ok(!mock.tools.some(({ name }) => name === "pi_fleet_debug"));
+  assert.ok(!mock.tools.some(({ name }) => name === "fleet_debug"));
 });
 
 test.skipIf(process.getuid === undefined)(

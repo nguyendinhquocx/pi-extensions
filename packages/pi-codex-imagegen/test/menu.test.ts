@@ -29,7 +29,7 @@ afterEach(() => setKeybindings(originalKeys));
 function fixture() {
   const controller = new AbortController();
   let current = true;
-  let settings = { toolEnabled: false, transparentBackground: false };
+  let settings = { toolEnabled: false, allowImageUploads: false, transparentBackground: false };
   const owner: ImagegenMenuOwner = {
     signal: controller.signal,
     isCurrent: () => current,
@@ -56,7 +56,7 @@ async function opened(tui: ReturnType<typeof createTuiHarness>, count: number) {
   await vi.waitFor(() => expect(tui.openCount).toBe(count));
 }
 
-it("uses one Kit navigator for actions, status and help without resolving authentication", async () => {
+it("uses one Kit navigator for actions and status without resolving authentication", async () => {
   const tui = createTuiHarness();
   const { ctx } = createMockContext({
     mode: "tui",
@@ -74,7 +74,8 @@ it("uses one Kit navigator for actions, status and help without resolving authen
   const running = showImagegenMenu(ctx, owner);
   await tui.waitForOpen();
   const main = plain(tui.render());
-  expect(main).toMatch(/Generate Image[\s\S]*Settings[\s\S]*Status[\s\S]*Help/);
+  expect(main).toMatch(/Generate Image[\s\S]*Settings[\s\S]*Status/);
+  expect(main).not.toContain("Help");
   expect(main).toContain("Codex internal image endpoint");
   expect(main).not.toMatch(/experimental/i);
   expect(owner.getAuthStatus).not.toHaveBeenCalled();
@@ -88,17 +89,14 @@ it("uses one Kit navigator for actions, status and help without resolving authen
   expect(status).not.toMatch(/experimental/i);
   expect(status).toMatch(/not verify account entitlement/);
   expect(status).toMatch(/Tool access: disabled/);
+  expect(status).toContain("Image uploads: disabled");
   expect(status).toContain("Each generation requires an output path.");
   expect(status).not.toMatch(/Output directory|outputDir/);
   expect(status).not.toContain("injected");
   expect(tui.render().join("")).not.toContain("\x1b[2J");
   tui.press("tui.select.cancel");
   await opened(tui, 3);
-  // Kit retains the Status selection on Back.
-  tui.press("tui.select.down");
-  tui.press("tui.select.confirm");
-  await opened(tui, 4);
-  expect(plain(tui.render())).toMatch(/quota refund/);
+  expect(plain(tui.render())).toContain("Generate Image");
   tui.press("ctrl+c");
   await running;
   expect(owner.generate).not.toHaveBeenCalled();
@@ -158,8 +156,7 @@ it("preserves native editing, multiline paste expansion, focused cursor and boun
   expect(frame.some((line) => line.includes(CURSOR_MARKER))).toBe(true);
   tui.invalidate();
   expect(tui.render()).toEqual(frame);
-  // External-editor launch is unavailable; no unreachable native hint is shown.
-  expect(plain(frame)).not.toMatch(/external editor/i);
+  expect(plain(frame)).toMatch(/external editor/i);
   tui.send("\r");
   expect(await running).toEqual({ kind: "submitted", prompt: `a\n${pasted}`.trim() });
 });
@@ -283,20 +280,60 @@ it.each([
   expect(await running).toMatchObject({ kind });
 });
 
-it("suppresses external-editor launch without changing native draft or displaying its hint", async () => {
+it.each([true, false])("Ctrl+G returns to the draft without generating, success=%s", async (success) => {
   const keys = new KeybindingsManager({ ...TUI_KEYBINDINGS, "app.editor.external": { defaultKeys: "ctrl+g" } });
   setKeybindings(keys);
   const tui = createTuiHarness({ keybindings: keys });
   const { owner } = fixture();
-  const { ctx } = createMockContext({ mode: "tui", custom: tui.custom });
-  const running = showImagegenPrompt(ctx, owner);
+  const start = vi.fn();
+  const stop = vi.fn();
+  const custom: typeof tui.custom = (factory, options) =>
+    tui.custom((host, ...args) => factory(Object.assign(host, { start, stop }), ...args), options);
+  const { ctx } = createMockContext({ mode: "tui", custom });
+  const program = success ? `require('node:fs').appendFileSync(process.argv[1],'!')` : `process.exit(1)`;
+  const running = showImagegenPrompt(ctx, { ...owner, externalEditorCommand: `"${process.execPath}" -e "${program}"` });
   await tui.waitForOpen();
   tui.type("native draft");
+  const pasted = "\nMore".repeat(30);
+  tui.send(`\x1b[200~${pasted}\x1b[201~`);
+  expect(plain(tui.render())).toMatch(/ctrl\+g external editor/i);
   tui.send("\x07");
-  expect(plain(tui.render())).toContain("native draft");
-  expect(plain(tui.render())).not.toMatch(/external editor/i);
+  expect(stop).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+  expect(tui.isOpen).toBe(true);
+  expect(owner.generate).not.toHaveBeenCalled();
+  if (!success) {
+    expect(plain(tui.render())).toContain("native draft");
+    expect(plain(tui.render())).toContain("unchanged");
+  }
   tui.send("\r");
-  expect(await running).toEqual({ kind: "submitted", prompt: "native draft" });
+  expect(await running).toEqual({ kind: "submitted", prompt: `native draft${pasted}${success ? "!" : ""}` });
+});
+
+it("rejects blank and oversized prompts before choosing a path and preserves Back versus Close", async () => {
+  const tui = createTuiHarness();
+  const { owner } = fixture();
+  const { ctx, notifications } = createMockContext({ mode: "tui", custom: tui.custom });
+  const running = showImagegenMenu(ctx, owner);
+  await tui.waitForOpen();
+  tui.send("\r");
+  await tui.waitForOpen();
+  for (const invalid of ["   ", "a".repeat(32_001)]) {
+    tui.send(`\x1b[200~${invalid}\x1b[201~`);
+    tui.send("\r");
+    await tui.waitForOpen();
+    expect(plain(tui.render())).toMatch(/ChatGPT.*quota/);
+    expect(plain(tui.render())).not.toContain("Image Output Path");
+  }
+  expect(notifications.at(-1)?.message).toMatch(/32,?000/);
+  tui.press("tui.select.cancel");
+  await tui.waitForOpen();
+  expect(plain(tui.render())).toContain("Codex Image Generation");
+  tui.send("\r");
+  await tui.waitForOpen();
+  tui.press("ctrl+c");
+  await running;
+  expect(owner.generate).not.toHaveBeenCalled();
 });
 
 it("sanitizes bidirectional prompt display without changing the native submitted draft", async () => {
@@ -351,9 +388,8 @@ it.each([
   expect(frames).toHaveLength(11);
   for (const { width, focused, lines } of frames) {
     const frame = lines.join("");
-    // At width one, native Editor puts its end-of-line cursor beyond the one
-    // visible cell. The bounded frame clips that cursor, not the draft.
-    const hasCursor = width > 1;
+    // Even a one-column viewport must show exactly one real cursor cell, never forged metadata.
+    const hasCursor = width > 0;
     expect(frame.split(CURSOR_MARKER).length - 1, `width=${width}, focused=${focused}`).toBe(
       Number(focused && hasCursor),
     );
