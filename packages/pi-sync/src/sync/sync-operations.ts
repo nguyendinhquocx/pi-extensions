@@ -1,15 +1,14 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CommandOptions } from "../commands/command-types.js";
 import { type EngineContext, engineHost } from "../engine/host.js";
-import { captureStartupReviewLock } from "../engine/state/lock.js";
+import { loadConfigForCheck } from "../engine/settings/config.js";
+import { lifecycleActions } from "../engine/settings/lifecycle.js";
+import type { AnySyncConfig } from "../engine/settings/settings-types.js";
+import { captureStartupReviewLock, withLock } from "../engine/state/lock.js";
+import { withStateDirectoryAccess } from "../engine/state/state-directory.js";
+import { authorizeAutomatic, requireSyncWriter } from "../engine/sync/automatic-policy.js";
 import { captureMutationOwner } from "../engine/sync/mutation-owner.js";
 import { engineContext } from "../runtime/local-host.js";
-import { loadConfigForCheck } from "../settings/config.js";
-import { lifecycleActions } from "../settings/lifecycle.js";
-import type { AnySyncConfig } from "../settings/settings-types.js";
-import { withLock } from "../state/lock.js";
-import { withStateDirectoryAccess } from "../state/state-directory.js";
-import { authorizeAutomatic, requireSyncWriter } from "./agent-policy.js";
 import {
   assertAutomaticRecoveryCleared,
   assertLocalRecoveryCleared,
@@ -39,16 +38,14 @@ export async function withTransfer<T>(
   };
   return withStateDirectoryAccess(async () => {
     writable();
-    if (!options.auto && (await recoverLocalTransactions(owned, signal))) {
-      if (!signal.aborted) ctx.ui.notify(LOCAL_RECOVERED_NOTICE, "warning");
-      return "cancelled";
-    }
-    const locked = async () => {
+    const locked = async (signal: AbortSignal) => {
+      signal.throwIfAborted();
       writable();
       if (!options.auto) await assertLocalRecoveryCleared();
       const operations = await engine();
       writable();
       const onCommit = () => {
+        signal.throwIfAborted();
         writable();
         options.onCommit?.();
       };
@@ -86,8 +83,19 @@ export async function withTransfer<T>(
       }
       return run(owned, input, operations);
     };
-    return withLock(kind, locked);
+    if (options.auto) return withLock(kind, () => locked(signal));
+    const { withManualTransferLock } = await import("../engine/sync/transfer-lock.js");
+    return withManualTransferLock(owned, kind, options, locked, (signal) => prepareTransfer(owned, signal, validate));
   });
+}
+
+async function prepareTransfer(owned: EngineContext, signal: AbortSignal, validate: () => void) {
+  const recovered = await recoverLocalTransactions(owned, signal);
+  validate();
+  signal.throwIfAborted();
+  if (!recovered) return true;
+  engineHost().notify(owned, LOCAL_RECOVERED_NOTICE, "warning");
+  return false;
 }
 
 export const push = (ctx: ExtensionContext, options: CommandOptions) =>
@@ -113,9 +121,9 @@ export async function shutdownPush(ctx: ExtensionContext, options: CommandOption
 
 export async function diff(ctx: ExtensionContext, options: CommandOptions) {
   if (ctx.mode !== "tui" || !ctx.hasUI) {
-    const operations = await engine();
+    const queries = await import("../engine/sync/sync-queries.js");
     options.signal?.throwIfAborted();
-    await withStateDirectoryAccess(() => operations.diff(ctx, options));
+    await withStateDirectoryAccess(() => queries.diff(ctx, options));
     return;
   }
   const [{ openDiffReview }, { showSyncDiffReview }] = await Promise.all([
@@ -134,14 +142,10 @@ export async function history(ctx: ExtensionContext, options: CommandOptions) {
   const [operations, owned] = await Promise.all([engine(), engineContext(ctx, options.reload)]);
   const validate = captureMutationOwner(owned, options.signal);
   validate();
-  const beforeWrite = async () => {
+  const beforeWrite = async (signal: AbortSignal) => {
     validate();
     engineHost().validateWrite?.();
-    const signal = options.signal ?? new AbortController().signal;
-    if (!(await recoverLocalTransactions(owned, signal))) return true;
-    validate();
-    ctx.ui.notify(LOCAL_RECOVERED_NOTICE, "warning");
-    return false;
+    return prepareTransfer(owned, signal, validate);
   };
   await withStateDirectoryAccess(() =>
     operations.history(

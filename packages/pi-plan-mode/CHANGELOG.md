@@ -1,5 +1,19 @@
 # @narumitw/pi-plan-mode
 
+## 0.68.0
+
+### Minor Changes
+
+- [#2349](https://github.com/narumiruna/pi-extensions/pull/2349) [`1fb809a`](https://github.com/narumiruna/pi-extensions/commit/1fb809a0b260d57df0ef7143112f304aafb2197d) Thanks [@narumiruna](https://github.com/narumiruna)! - Compact the Plan widget above the editor. Show a scrollbar and the visible row range in split and floating Plan panes only when the plan does not fit.
+
+## 0.67.1
+
+### Patch Changes
+
+- [#2346](https://github.com/narumiruna/pi-extensions/pull/2346) [`4b6d41a`](https://github.com/narumiruna/pi-extensions/commit/4b6d41a843f584deac1556be0fedc0712111a04e) Thanks [@narumiruna](https://github.com/narumiruna)! - Remove dedicated Help actions from slash command menus and submenus. Existing direct `help` subcommands and Status actions remain available.
+- Updated dependencies [[`f8b1bfa`](https://github.com/narumiruna/pi-extensions/commit/f8b1bfa6179e624e61380beeb490cd43129edc1f)]:
+  - @narumitw/pi-tui-kit@0.80.0
+
 ## 0.67.0
 
 ### Minor Changes

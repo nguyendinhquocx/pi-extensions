@@ -1,6 +1,7 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { CommandArguments } from "../engine/commands/command-types.js";
 import { SHUTDOWN_DESCRIPTION, STARTUP_DESCRIPTION } from "../ui/sync-behavior.js";
-import type { CommandArgumentCompletion, CommandOptions } from "./command-types.js";
+import type { CommandArgumentCompletion, ParsedOptions } from "./command-types.js";
 
 const YES_FLAG_COMPLETIONS: readonly CommandArgumentCompletion[] = [
   { value: "--yes", label: "--yes", description: "Skip confirmation prompts" },
@@ -72,7 +73,7 @@ export function splitArgs(input: string) {
   return input.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((arg) => arg.replace(/^['"]|['"]$/g, "")) ?? [];
 }
 
-export function parseOptions(args: string[]): CommandOptions {
+export function parseOptions(args: string[]): ParsedOptions {
   const values: string[] = [];
   let yes = false;
   let force = false;
@@ -121,7 +122,7 @@ export function retiredSyncCommandGuidance(command: string | undefined): string 
   return undefined;
 }
 
-export function validateCommandOptions(command: string, options: CommandOptions) {
+export function validateCommandOptions(command: string, options: CommandArguments) {
   if (options.setup && !syncFlagCompletions(command)?.includes(SETUP_FLAG_COMPLETION)) {
     throw new Error(`--setup is not supported by /sync ${command}.`);
   }
@@ -244,8 +245,8 @@ export function usage() {
     `On shutdown: ${SHUTDOWN_DESCRIPTION}`,
     "Startup includes reload and session replacement. New shutdown actions run only on quit, with or without sessions. They do not add sessions.",
     "New automatic transfers require an accepted baseline and matching selection. Publishing requires verified conditional writes or a lease. Sync may upload, replace or delete selected files. No automatic resource reload.",
-    "If another Pi blocks local writes, startup can retry once at an idle event within 30 seconds of deferral. Closing a window alone does not trigger a retry. Opening /sync cancels the wait.",
-    "Manual Sync never queues approval. Close the other Pi windows, then retry Sync in /sync to review a fresh plan. Keep journals and backups after interrupted writes. Off does not disable file protection or required recovery.",
+    "If a session protects a required write, startup can retry once at an idle event within the original 30-second startup budget. Closing a window alone does not trigger a retry. Opening /sync cancels the wait.",
+    "Manual Sync never queues approval. Leave unrelated windows open. After any conflict clears, retry Sync in /sync to review a fresh plan. Keep journals and backups after interrupted writes. Off does not disable file protection or required recovery.",
     "Selecting a startup or shutdown action saves immediately and converts both actions for a legacy setup. A legacy shutdown push requires sessions and can also run on new, resume or fork, but not reload. Older clients cannot read any setup after the settings file upgrades to version 10.",
     "Autonomous sync and Continuous sync are retired. Saved flags no longer transfer files or call a model. Use Sync now to review a transfer.",
     "Settings: open /sync → Settings to review sync setups and storage connections. Use /sync init or edit pi-sync.json in the Pi agent directory for manual setup. Version 1 and version 2 settings are unsupported and are never rewritten.",

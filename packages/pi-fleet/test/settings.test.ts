@@ -10,7 +10,7 @@ import {
   DEFAULT_FLEET_SETTINGS,
   loadFleetSettings,
   normalizeFleetSettingsDocument,
-} from "../src/settings.js";
+} from "../src/pi/settings.js";
 
 function temporarySettings(t: TestContext) {
   const directory = mkdtempSync(path.join(os.tmpdir(), "pi-fleet-settings-"));
@@ -69,7 +69,7 @@ test("normalization accepts partial settings and rejects invalid owned values", 
       },
     },
   );
-  for (const defaultTerminal of ["zellij", "herdr", "rex", "auto"] as const) {
+  for (const defaultTerminal of ["zellij", "herdr", "rex", "zmx", "auto"] as const) {
     assert.deepEqual(normalizeFleetSettingsDocument({ defaultTerminal }), {
       settings: { ...DEFAULT_FLEET_SETTINGS, defaultTerminal },
       sources: {

@@ -2,7 +2,19 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { withEngineMutationQueue as withFileMutationQueue, withSessionWriteProtection } from "../host.js";
+import {
+  checkSessionWrite,
+  withEngineMutationQueue as withFileMutationQueue,
+  withSessionWriteProtection,
+} from "../host.js";
+import { isPathInside } from "../paths.js";
+import { configuredSnapshotPathMatcher } from "../policy/directory.js";
+import { mergePathIdentity } from "../policy/path-identity.js";
+import {
+  assertAgentDirectorySnapshotBound,
+  MAX_AGENT_DIRECTORY_BYTES,
+  snapshotBase64Size,
+} from "../policy/snapshot-bounds.js";
 import { agentDir } from "../snapshot/session-paths.js";
 import {
   agentDirectoryConfiguredSessionDir,
@@ -12,7 +24,6 @@ import {
   snapshotTarget,
 } from "../snapshot/snapshot.js";
 import { preflightSnapshotApply, preflightSnapshotMutations } from "../snapshot/snapshot-apply.js";
-import { assertAgentDirectorySnapshotBound, MAX_AGENT_DIRECTORY_BYTES } from "../snapshot/snapshot-bounds.js";
 import {
   assertProjectedAgentDirectoryBudget,
   recheckAgentDirectoryBudget,
@@ -20,13 +31,10 @@ import {
 import { assertUnexcludedTargets } from "../snapshot/snapshot-exclude-safety.js";
 import { assertCanonicalMutationTargets, createMutationParents } from "../snapshot/snapshot-mutation-queues.js";
 import { sessionStorageRoot } from "../snapshot/snapshot-paths.js";
-import { snapshotBase64Size } from "../snapshot/snapshot-payload.js";
 import type { Snapshot, SnapshotOptions } from "../snapshot/snapshot-types.js";
 import { syncDirectory } from "../state/json-file.js";
 import { syncMutationParents } from "../state/mutation-directory-sync.js";
-import { ContinuousError } from "./continuous-errors.js";
-import { mergePathIdentity } from "./file-merge-planner.js";
-import { configuredSnapshotPathMatcher } from "./sync-policy.js";
+import { TransferError } from "../transfer-errors.js";
 import { fileHashMap } from "./sync-state.js";
 
 export async function preflightMergedTargets(
@@ -76,6 +84,7 @@ export async function preflightMergedTargets(
       options,
     );
   }
+  return [...new Set([...targets, ...removedTargets])];
 }
 
 function requireManagedChanges(paths: Iterable<string>, options: SnapshotOptions) {
@@ -159,7 +168,7 @@ async function assertDistinctMergedTargets(
         (finalPaths.has(existing) && finalPaths.has(relative)))
     )
       throw new Error("Merged paths resolve to the same file; reviewed directional recovery is required.");
-    if (protectedKeys.has(key) && changed.has(relative))
+    if (changed.has(relative) && [...protectedKeys].some((file) => isPathInside(key, file) || isPathInside(file, key)))
       throw new Error("A merged transfer targets the current session; review is required.");
     keys.set(key, relative);
   }
@@ -324,8 +333,12 @@ export async function applyMergedSnapshot(
   const changedFiles = paths.filter((item) => beforeHashes[item] !== afterHashes[item]);
   requireManagedChanges(changedFiles, options);
   const changed = [...new Set([...changedFiles, ...intermediateDirectories])].sort();
-  const protectedKeys = new Set([...protectedPaths].map(mergePathIdentity));
-  if (changed.some((item) => protectedKeys.has(mergePathIdentity(item)))) {
+  const protectedKeys = [...protectedPaths].map(mergePathIdentity);
+  if (
+    changed
+      .map(mergePathIdentity)
+      .some((key) => protectedKeys.some((file) => isPathInside(key, file) || isPathInside(file, key)))
+  ) {
     throw new Error("A merged transfer targets the current session; review is required.");
   }
   const targets = changed.map((item) => snapshotTarget(root, item, options.sessionDir));
@@ -442,6 +455,7 @@ export async function applyMergedSnapshot(
         );
     const removedTargets = new Set([...removed].map((item) => snapshotTarget(root, item, options.sessionDir)));
     await assertCanonicalMergedTargets(root, changed, options);
+    await checkSessionWrite([...plan.deletes, ...plan.writes.map(({ target }) => target)]);
     await validate();
     const requireReviewedHash = (relative: string, hash?: string) => {
       if (hash !== beforeHashes[relative] && hash !== afterHashes[relative])
@@ -491,7 +505,7 @@ export async function applyMergedSnapshot(
           return hash !== beforeHashes[relative] && hash !== afterHashes[relative];
         })
       )
-        throw new ContinuousError(
+        throw new TransferError(
           "unsafe",
           "Cannot verify the size-limited local apply image: local files changed. Keep the merge journal and backup for review.",
         );

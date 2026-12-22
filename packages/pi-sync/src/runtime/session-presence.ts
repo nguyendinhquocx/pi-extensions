@@ -3,10 +3,10 @@ import { lstatSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { canonicalRootGuard, UnverifiedProcessError, withCleanup } from "../engine/operation-guards.js";
 import { record } from "../engine/record.js";
 import { SyncPeerError } from "../engine/sync/sync-errors.js";
 import {
-  canonicalRootGuard,
   privateDirectory,
   processExited,
   publishPrivateRecord,
@@ -14,10 +14,8 @@ import {
   readPrivateRecord,
   readProcessBirth,
   runtimePaths,
-  UnverifiedProcessError,
   validBirth,
 } from "./identity.js";
-import { withCleanup } from "./lifecycle.js";
 
 interface Owner {
   version: 1;
@@ -64,6 +62,11 @@ async function readMarker(paths: RuntimePaths) {
   if (value === undefined) return;
   if (!owner(value, paths.root)) throw invalid();
   return value;
+}
+
+async function requireFreeMarker(paths: RuntimePaths) {
+  const previous = await readMarker(paths);
+  if (previous && !(await processExited(previous))) throw invalid();
 }
 
 async function newOwner(paths: RuntimePaths): Promise<Owner> {
@@ -216,8 +219,19 @@ export function sessionPresenceReader(root: string) {
     assertLocation();
     return otherProcess;
   }
+  async function check(targets: readonly string[], stage: "preflight" | "write" = "preflight") {
+    const { paths, assertLocation } = await locate();
+    assertLocation();
+    if (stage === "preflight") await requireFreeMarker(paths);
+    const { files, pending } = await readPresence(paths, "write");
+    assertLocation();
+    const protectedPaths = [...files, ...pending];
+    if (targets.some((target) => protectedPaths.some((file) => sessionPathsOverlap(target, file))))
+      throw new SyncPeerError(stage);
+  }
   return {
     hasOtherProcess,
+    check,
     async files() {
       const { paths, assertLocation } = await locate();
       assertLocation();
@@ -225,17 +239,11 @@ export function sessionPresenceReader(root: string) {
       assertLocation();
       return files;
     },
-    protect<T>(
-      targets: readonly string[],
-      action: () => Promise<T>,
-      validate: () => void,
-      reviewedForcePull = false,
-    ): Promise<T> {
+    protect<T>(targets: readonly string[], action: () => Promise<T>, validate: () => void): Promise<T> {
       const protectedWrite = tail.then(async () => {
         const { paths, assertLocation, owner } = await locate();
         assertLocation();
-        const previous = await readMarker(paths);
-        if (previous && !(await processExited(previous))) throw invalid();
+        await requireFreeMarker(paths);
         const identity = { ...owner, id: randomUUID() };
         const file = path.join(paths.directory, markerName);
         assertLocation();
@@ -243,19 +251,7 @@ export function sessionPresenceReader(root: string) {
         await publishPrivateRecord(paths, file, identity);
         return withCleanup(
           async () => {
-            assertLocation();
-            const { files, pending, otherProcess } = await readPresence(paths, "write");
-            if (otherProcess && !reviewedForcePull) throw new SyncPeerError("write");
-            if (
-              targets.some(
-                (target) =>
-                  files.some((file) => sessionPathsOverlap(target, file)) ||
-                  pending.some((dir) => sessionPathsOverlap(target, dir)),
-              )
-            )
-              throw new Error(
-                "A live Pi session or session transition protects this path. Wait or reload the other Pi before retrying.",
-              );
+            await check(targets, "write");
             assertLocation();
             validate();
             return action();

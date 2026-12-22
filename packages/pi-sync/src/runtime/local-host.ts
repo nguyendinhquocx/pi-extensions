@@ -5,11 +5,11 @@ import path from "node:path";
 import { type ExtensionContext, getAgentDir, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import lockfile from "proper-lockfile";
 import type { DebugEvent } from "../engine/debug-log.js";
-import { configureEngineHost, type EngineContext, getEngineRoot } from "../engine/host.js";
-import { setSyncStatus } from "../ui/sync-status.js";
-import { canonicalRootGuard } from "./identity.js";
+import { configureEngineHost, type EngineContext, type EngineInteractions, getEngineRoot } from "../engine/host.js";
+import { canonicalRootGuard, withCleanup } from "../engine/operation-guards.js";
+import { SyncPeerError } from "../engine/sync/sync-errors.js";
+import { setSyncStatus, showOperationNotice } from "../ui/sync-status.js";
 import { assertLegacyOwnerAllowsWrite, inspectLegacyOwner } from "./legacy-owner.js";
-import { withCleanup } from "./lifecycle.js";
 import { sessionPathsOverlap, sessionPresenceReader } from "./session-presence.js";
 
 export function createLocalOwner(ctx: ExtensionContext) {
@@ -33,6 +33,37 @@ export function createLocalOwner(ctx: ExtensionContext) {
 export type LocalOwner = ReturnType<typeof createLocalOwner>;
 const scope = new AsyncLocalStorage<{ owner: LocalOwner; requestReload?: () => Promise<void> }>();
 export const SYNC_BINDING_UNAVAILABLE = "Pi Sync session changed. Use /reload before retrying.";
+
+export const localInteractions: EngineInteractions = {
+  reports: async () => (await import("../ui/query-reports.js")).queryReports,
+  notify: (ctx, message, level, layout) => {
+    const { ui } = ctx as ExtensionContext;
+    if (layout) Reflect.apply(ui.notify, ui, [message, level, layout]);
+    else ui.notify(message, level);
+  },
+  status: (ctx, value, presentation) => setSyncStatus(ctx as ExtensionContext, value, presentation),
+  operationNotice: (ctx, notice) => showOperationNotice(ctx as ExtensionContext, notice),
+  review: async (ctx, request, signal, isCurrent) => {
+    const { reviewTransfer } = await import("../ui/transfer-review.js");
+    if (signal?.aborted || !isCurrent()) return false;
+    return reviewTransfer(ctx as ExtensionContext, request, signal, isCurrent);
+  },
+  chooseConflict: async (ctx, groups, signal, validate) => {
+    const { chooseConflict } = await import("../ui/conflict-review.js");
+    validate();
+    return chooseConflict(ctx as ExtensionContext, groups, signal);
+  },
+  resolveConflict: async (ctx, signal, validate) => {
+    const { resolveConflict } = await import("../ui/conflict-review.js");
+    validate();
+    return resolveConflict(ctx as ExtensionContext, signal);
+  },
+  history: async (ctx, request, signal, validate) => {
+    const { showHistory } = await import("../ui/history.js");
+    validate();
+    return showHistory(ctx as ExtensionContext, request, signal);
+  },
+};
 
 export function installLocalHost() {
   configureEngineHost({
@@ -58,33 +89,24 @@ export function installLocalHost() {
         return withCleanup(action, release);
       });
     },
-    protectSessionWrite: (targets, action, reviewedForcePull) => {
+    checkSessionWrite: async (targets) => {
       const owner = requireOwner();
-      const validate = () => {
-        owner.assertRoot();
-        assertLegacyOwnerAllowsWrite(owner.root);
-        const active = owner.manager.getSessionFile?.();
-        if (active && targets.some((target) => sessionPathsOverlap(active, target)))
-          throw new Error("A live Pi session protects this path.");
-      };
-      return owner.presence.protect(targets, action, validate, reviewedForcePull);
+      await owner.presence.check(targets);
+      validateSessionWrite(owner, targets, "preflight");
     },
-    review: async (ctx, request, signal, isCurrent) => {
-      const { confirmMergeReview } = await import("../ui/merge-review.js");
-      if (!isCurrent() || signal?.aborted) return false;
-      return confirmMergeReview(
-        ctx as ExtensionContext,
-        request.title,
-        request.content,
-        signal,
-        isCurrent,
-        request.confirmationLabel,
-        request.summaryLines,
-      );
+    protectSessionWrite: (targets, action) => {
+      const owner = requireOwner();
+      return owner.presence.protect(targets, action, () => validateSessionWrite(owner, targets, "write"));
     },
-    status: (ctx, value, presentation) =>
-      setSyncStatus(ctx as ExtensionContext, value, presentation as Parameters<typeof setSyncStatus>[2]),
+    ...localInteractions,
   });
+}
+
+function validateSessionWrite(owner: LocalOwner, targets: readonly string[], stage: "preflight" | "write") {
+  owner.assertRoot();
+  assertLegacyOwnerAllowsWrite(owner.root);
+  const active = owner.manager.getSessionFile?.();
+  if (active && targets.some((target) => sessionPathsOverlap(active, target))) throw new SyncPeerError(stage);
 }
 
 function requireOwner() {
@@ -105,6 +127,7 @@ export async function engineContext(ctx: ExtensionContext, allowReload = false):
   return new Proxy(ctx, {
     get(target, key) {
       if (key === "protectedSessionFiles") return protectedSessionFiles;
+      if (key === "currentSessionFiles" && local) return () => local.owner.presence.files();
       if (key === "reload") return reload;
       return Reflect.get(target, key, target);
     },

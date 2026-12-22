@@ -6,13 +6,13 @@ import { test, vi } from "vitest";
 import { createMockContext } from "../../../test/support.js";
 import { executeCommand } from "../src/commands/command-execution.js";
 import { configureEngineHost, engineHost } from "../src/engine/host.js";
+import { loadConfig, syncCheckConfigFingerprint } from "../src/engine/settings/config.js";
+import { localConfigPath } from "../src/engine/settings/config-file.js";
+import { updateLocalConfig } from "../src/engine/settings/settings-store.js";
+import type { PiSyncSettingsV3 } from "../src/engine/settings/settings-types.js";
+import { writeStateForConfig } from "../src/engine/state/sync-state-store.js";
 import { pull } from "../src/engine/sync/sync-mutations.js";
 import { syncBoth } from "../src/engine/sync/sync-operations.js";
-import { loadConfig, syncCheckConfigFingerprint } from "../src/settings/config.js";
-import { localConfigPath } from "../src/settings/config-file.js";
-import { updateLocalConfig } from "../src/settings/settings-store.js";
-import type { PiSyncSettingsV3 } from "../src/settings/settings-types.js";
-import { writeStateForConfig } from "../src/state/sync-state-store.js";
 import { createSyncLoaders } from "../src/sync/sync-loaders.js";
 import type { RunRouteIntent } from "../src/ui/cancellable-operation.js";
 import { showSyncManager } from "../src/ui/manager-ui.js";
@@ -145,14 +145,14 @@ for (const mode of ["tui", "rpc"] as const) {
         assert.equal(notifications.length, 1);
         assert.equal(notifications[0]?.level, mode === "tui" ? "warning" : "error");
         const message = notifications[0]?.message ?? "";
-        assert.match(message, /Cannot verify exclusive access.*retry/u);
+        assert.match(message, /Cannot verify Pi session presence.*retry/u);
         assert.doesNotMatch(message, /Another Pi process|Settings|\/sync diff|private probe failure/u);
       }));
   }
 }
 
-test("a busy peer stops an ordinary manager Pull after comparison without rereading storage", () =>
-  configured(async () => {
+test("a verified peer permits ordinary manager Pull after comparison and revalidation", () =>
+  configured(async (agentDir) => {
     configureEngineHost({ ...engineHost(), hasOtherProcess: async () => true });
     const backend = new MemorySyncBackend();
     await backend.publishSnapshot(snapshot([{ path: "settings.json", content: Buffer.from("{}") }]), {
@@ -171,12 +171,11 @@ test("a busy peer stops an ordinary manager Pull after comparison without reread
       intent: "reject-conflicts",
       fingerprint,
     });
-    assert.equal(result.kind, "failed");
-    assert.equal(readHead.mock.calls.length, 1);
-    assert.equal(notifications.length, 1);
-    assert.equal(notifications[0]?.level, "warning");
-    assert.match(notifications[0]?.message ?? "", /Another Pi process.*Close.*retry.*in \/sync/u);
-    assert.doesNotMatch(notifications[0]?.message ?? "", /Settings|\/sync diff/u);
+    assert.equal(result.kind, "completed", JSON.stringify(notifications));
+    assert.ok(readHead.mock.calls.length > 1);
+    assert.equal(readFileSync(path.join(agentDir, "settings.json"), "utf8"), "{}");
+    assert.ok(notifications.some(({ message }) => message.startsWith("Pulled ")));
+    assert.ok(notifications.every(({ level }) => level === "info"));
   }));
 
 for (const [label, route] of setupActions) {

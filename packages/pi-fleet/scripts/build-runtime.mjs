@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { readdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRuntimeBuilder } from "../../../scripts/runtime-builder.mjs";
@@ -12,14 +13,12 @@ export const { buildRuntime, validateEagerGraph, validateGeneratedFiles, publish
     "// @ts-nocheck -- the generated entry uses a .ts extension for Pi's Jiti loader.",
   ].join("\n"),
   forbiddenEagerInputs: [
-    "src/ghostty.ts",
-    "src/launch-runtime.ts",
-    "src/launcher.ts",
-    "src/menu.ts",
-    "src/pi-invocation.ts",
-    "src/rex.ts",
-    "src/tmux.ts",
-    "src/zellij.ts",
+    ...readdirSync(new URL("../src/terminals/", import.meta.url))
+      .filter((name) => name.endsWith(".ts") && name !== "registry.ts")
+      .map((name) => `src/terminals/${name}`),
+    "src/children/launcher.ts",
+    "src/children/pi-invocation.ts",
+    "src/pi/menu.ts",
   ],
   forbiddenEagerExternals: ["@narumitw/pi-tui-kit"],
 });

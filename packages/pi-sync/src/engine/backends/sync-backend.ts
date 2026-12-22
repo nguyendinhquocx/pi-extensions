@@ -1,6 +1,5 @@
+import { sameSnapshotSelection } from "../policy/selection.js";
 import type { Snapshot, SnapshotSelection } from "../snapshot/snapshot-types.js";
-
-import { sameSnapshotSelection } from "../sync/sync-policy.js";
 
 export const HISTORY_PREVIEW_LIMIT = 20;
 
@@ -29,6 +28,7 @@ export type ExpectedRemoteHead = { kind: "missing" } | { kind: "revision"; revis
 
 export interface PublishSnapshotOptions {
   signal?: AbortSignal;
+  prepareCommit?: () => Promise<void>;
   validatePublication?: () => Promise<void>;
   preservePreviousHead?: boolean;
   onCommit?: () => void;
@@ -51,6 +51,11 @@ export interface BackendDiagnostic {
   level: "info" | "warning" | "error";
   message: string;
 }
+
+export type RecoveryBackend = Pick<
+  SyncBackend,
+  "identity" | "sameRevision" | "matchesUncommittedRecoveryHead" | "readHead" | "readSnapshot"
+>;
 
 export interface SyncBackend {
   readonly identity: string;

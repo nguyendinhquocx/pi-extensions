@@ -4,12 +4,12 @@ import { type ExtensionCommandContext, initTheme } from "@earendil-works/pi-codi
 import { createTuiHarness } from "@narumitw/pi-tui-kit/testing";
 import { test } from "vitest";
 import { createMockContext } from "../../../test/support.js";
-import { loadConfig, syncConfigReviewIdentity } from "../src/settings/config.js";
-import { localConfigPath } from "../src/settings/config-file.js";
-import { removeSyncSetup } from "../src/settings/settings-management.js";
-import { updateLocalConfig } from "../src/settings/settings-store.js";
-import type { OperationAvailability } from "../src/state/operation-availability.js";
-import { readStateForConfig, writeStateForConfig } from "../src/state/sync-state-store.js";
+import { loadConfig, syncConfigReviewIdentity } from "../src/engine/settings/config.js";
+import { localConfigPath } from "../src/engine/settings/config-file.js";
+import { removeSyncSetup } from "../src/engine/settings/settings-management.js";
+import { updateLocalConfig } from "../src/engine/settings/settings-store.js";
+import type { OperationAvailability } from "../src/engine/state/operation-availability.js";
+import { readStateForConfig, writeStateForConfig } from "../src/engine/state/sync-state-store.js";
 import { describeManagerState, MAIN_MENU_ACTIONS } from "../src/ui/manager-state.js";
 import { showSyncManager } from "../src/ui/manager-ui.js";
 import { showSyncSettings } from "../src/ui/settings-ui.js";
@@ -117,6 +117,7 @@ const operationStates: OperationAvailability[] = [
     lock: { id: "live", pid: process.pid, command: "long-running-sync-command", startedAt: new Date().toISOString() },
   },
   { kind: "busy", metadata: "missing" },
+  { kind: "unverified", lock: { id: "unknown", pid: 1, command: "push", startedAt: "2000-01-01" } },
   { kind: "recoverable-stale", lock: { id: "old", pid: 1, command: "push", startedAt: "2000-01-01" } },
   { kind: "recoverable-unreadable" },
   { kind: "inspection-error", message: "injected" },
@@ -130,7 +131,8 @@ for (const operation of operationStates) {
         "History",
       ]);
       if (operation.kind === "live") {
-        assert.ok(manager.title.startsWith(`Manage sync\nRunning: long-running-sy… (pid ${process.pid}).`));
+        assert.ok(manager.title.startsWith(`Manage sync\nRunning: unknown operation (pid ${process.pid}). Lock age:`));
+        assert.doesNotMatch(manager.title, /long-running-sync-command/);
       }
     });
   });

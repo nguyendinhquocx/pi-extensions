@@ -3,10 +3,10 @@ import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { createRpcHarness, createTuiHarness } from "@narumitw/pi-tui-kit/testing";
 import { test } from "vitest";
 import { createMockContext } from "../../../test/support.js";
-import type { SpawnSessionInput } from "../src/fleet-controller.js";
-import { createTerminalLaunchError } from "../src/launch-runtime.js";
-import { createFleetMenu, type FleetMenuSource, type FleetMenuState, showFleetMenu } from "../src/menu.js";
-import { DEFAULT_FLEET_SETTINGS, type FleetSettingsPatch, type FleetSettingsState } from "../src/settings.js";
+import { createFleetMenu, type FleetMenuSource, type FleetMenuState, showFleetMenu } from "../src/pi/menu.js";
+import { DEFAULT_FLEET_SETTINGS, type FleetSettingsPatch, type FleetSettingsState } from "../src/pi/settings.js";
+import type { SpawnSessionInput } from "../src/sessions/controller.js";
+import { createTerminalLaunchError } from "../src/terminals/factory.js";
 
 const defaultSettings: FleetSettingsState = {
   settings: { ...DEFAULT_FLEET_SETTINGS },
@@ -60,6 +60,7 @@ function source(overrides: Partial<FleetMenuSource> = {}) {
   const calls: unknown[] = [];
   const value: FleetMenuSource = {
     snapshot: async () => disconnected,
+    resolveTerminal: (preference) => (preference === "auto" ? "tmux" : preference),
     spawn: async (_ctx, input) => {
       calls.push({ kind: "spawn", input });
     },
@@ -132,7 +133,7 @@ test("main menu exposes New Pi session first plus Settings and Status", async ()
       ["debug", "Off"],
     ],
   );
-  assert.deepEqual(settings.items[0]?.values, ["Automatic", "tmux", "Ghostty", "Zellij", "Herdr", "Rex"]);
+  assert.deepEqual(settings.items[0]?.values, ["Automatic", "tmux", "Ghostty", "Zellij", "Herdr", "Rex", "zmx"]);
   assert.match((settings.lines ?? []).join("\n"), /\/tmp\/pi-fleet\.json/u);
 
   const invalidState: FleetMenuState = {
@@ -192,6 +193,16 @@ test("setting actions persist exact patches and reject failed saves", async () =
     { kind: "stay" },
   );
   assert.deepEqual(
+    await firstMenu.actions.setTerminal({
+      ctx: context.ctx,
+      state: disconnected,
+      signal: new AbortController().signal,
+      itemId: "defaultTerminal",
+      value: "zmx",
+    }),
+    { kind: "stay" },
+  );
+  assert.deepEqual(
     await firstMenu.actions.setConfirmation({
       ctx: context.ctx,
       state: disconnected,
@@ -218,6 +229,7 @@ test("setting actions persist exact patches and reject failed saves", async () =
     { kind: "settings", patch: { defaultTerminal: "ghostty" } },
     { kind: "settings", patch: { defaultTerminal: "zellij" } },
     { kind: "settings", patch: { defaultTerminal: "rex" } },
+    { kind: "settings", patch: { defaultTerminal: "zmx" } },
     { kind: "settings", patch: { confirmSessionLaunch: false } },
     { kind: "settings", patch: { debug: true } },
     { kind: "settings", patch: { debug: false } },
@@ -251,7 +263,7 @@ function editorContext(select: ExtensionCommandContext["ui"]["select"]) {
   return { ctx, tui };
 }
 
-test("spawn defers automatic backend resolution to the controller", async () => {
+test("spawn previews and pins the automatically resolved split backend", async () => {
   const { source: menuSource, calls } = source({ snapshot: async () => disconnected });
   const { menu } = createFleetMenu(menuSource);
   const selectionTitles: string[] = [];
@@ -275,12 +287,13 @@ test("spawn defers automatic backend resolution to the controller", async () => 
   assert.deepEqual(calls, []);
   tui.send("\r");
   assert.deepEqual(await result, { kind: "close" });
-  assert.deepEqual(selectionTitles, ["Terminal split direction"]);
+  assert.deepEqual(selectionTitles, ["tmux split direction"]);
   assert.deepEqual(selectionOptions, [["Right", "Down", "Left", "Up"]]);
   assert.deepEqual(calls, [
     {
       kind: "spawn",
       input: {
+        terminal: "tmux",
         direction: "down",
         task: "Investigate tests\nReport back",
       } satisfies SpawnSessionInput,
@@ -298,8 +311,16 @@ test("spawn uses Ghostty after it is selected in Settings", async () => {
   const context = createMockContext({
     mode: "rpc",
     hasUI: true,
-    select: async () => "Left",
-    input: async () => "",
+    select: async (title: string, options: string[]) => {
+      assert.equal(title, "Ghostty split direction");
+      assert.deepEqual(options, ["Right", "Down", "Left", "Up"]);
+      return "Left";
+    },
+    input: async (title: string, hint: string) => {
+      assert.equal(title, "Optional first task");
+      assert.equal(hint, "Submit an empty value for an idle child session");
+      return "";
+    },
   });
   const result = await menu.actions.spawn({
     ctx: context.ctx,
@@ -311,7 +332,7 @@ test("spawn uses Ghostty after it is selected in Settings", async () => {
   assert.deepEqual(calls, [
     {
       kind: "spawn",
-      input: { direction: "left" } satisfies SpawnSessionInput,
+      input: { terminal: "ghostty", direction: "left" } satisfies SpawnSessionInput,
     },
   ]);
 });
@@ -341,9 +362,66 @@ test("spawn uses Zellij after it is selected in Settings", async () => {
   assert.deepEqual(calls, [
     {
       kind: "spawn",
-      input: { direction: "up" } satisfies SpawnSessionInput,
+      input: { terminal: "zellij", direction: "up" } satisfies SpawnSessionInput,
     },
   ]);
+});
+
+test.for(["auto", "zmx"] as const)("TUI %s launches a detached zmx session without a direction", async (preference) => {
+  const state: FleetMenuState = {
+    ...disconnected,
+    settings: { ...disconnected.settings, defaultTerminal: preference },
+  };
+  const { source: menuSource, calls } = source({
+    resolveTerminal: (value) => (value === "auto" ? "zmx" : value),
+  });
+  const { ctx, tui } = editorContext(async () => assert.fail("Unexpected split direction"));
+  const launch = createFleetMenu(menuSource).menu.actions.spawn({
+    ctx,
+    state,
+    signal: new AbortController().signal,
+    itemId: "spawn",
+  });
+  await tui.waitForOpen();
+  assert.match(tui.render().join("\n"), /Optional first task.*detached zmx session/u);
+  state.settings.defaultTerminal = "tmux";
+  tui.type("Investigate tests");
+  tui.send("\r");
+  assert.deepEqual(await launch, { kind: "close" });
+  assert.deepEqual(calls, [{ kind: "spawn", input: { terminal: "zmx", task: "Investigate tests" } }]);
+});
+
+test("cancelled zmx launches keep recovery hints without exposing the first task", async () => {
+  const { ctx, tui } = editorContext(async () => assert.fail("Unexpected split direction"));
+  const messages: string[] = [];
+  ctx.ui.notify = (message) => messages.push(message);
+  const terminalId = "local-pifleet-0123456789abcdef01234567";
+  const { source: menuSource } = source({
+    resolveTerminal: () => "zmx",
+    spawn: async (_ctx, _input, signal) => {
+      assert.ok(signal);
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      throw createTerminalLaunchError("zmx", "Launch interrupted.", true, terminalId);
+    },
+  });
+  const launch = createFleetMenu(menuSource).menu.actions.spawn({
+    ctx,
+    state: disconnected,
+    signal: new AbortController().signal,
+    itemId: "spawn",
+  });
+  await tui.waitForOpen();
+  tui.type("private task");
+  tui.send("\r");
+  await tui.waitForOpen();
+  assert.match(tui.render().join("\n"), /Launching a detached zmx session/u);
+  tui.press("tui.select.cancel");
+  assert.deepEqual(await launch, { kind: "stay" });
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /detached zmx session.*may have received the first task/u);
+  assert.match(messages[0], /zmx list --short.*env -u ZMX_SESSION_PREFIX zmx attach/u);
+  assert.ok(messages[0].includes(terminalId));
+  assert.doesNotMatch(messages[0], /private task|split/u);
 });
 
 test.for(["before split", "idle split", "possible kickoff", "stale"])("launch cancellation: %s", async (stage) => {
@@ -425,7 +503,7 @@ test("the Launching loader owns cancellation only after task submission", async 
   tui.send("\r");
   await tui.waitForOpen();
   assert.match(tui.render().join("\n"), /Launching/);
-  assert.deepEqual(calls, [{ direction: "right" }]);
+  assert.deepEqual(calls, [{ terminal: "tmux", direction: "right" }]);
   tui.press("tui.select.cancel");
   await waitForOpenCount(tui, 4);
   assert.equal(launch?.aborted, true);

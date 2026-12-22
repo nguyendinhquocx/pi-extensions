@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { ResolvedWebDavBackend } from "../src/backends/backend-types.js";
+import type { ResolvedWebDavBackend } from "../src/engine/backends/backend-types.js";
 
 export interface MockWebDavOptions {
   beforeRequest?(request: RecordedWebDavRequest, signal: AbortSignal): Promise<void>;
+  beforeStore?(path: string): Promise<void>;
   username?: string;
   password?: string;
   ignoreConditions?: boolean;
@@ -136,6 +137,8 @@ export class MockWebDavServer {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     const body = Buffer.concat(chunks);
+    // A server that has received the whole request can finish after client exit.
+    if (this.options.beforeStore) await this.options.beforeStore(path);
     const existing = this.resources.get(path);
     if (!this.options.ignoreConditions) {
       if (request.headers["if-none-match"] === "*" && existing) return send(response, 412);

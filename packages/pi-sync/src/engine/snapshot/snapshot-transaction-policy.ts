@@ -2,10 +2,12 @@ import type { BigIntStats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { assertWithinRoot, isDeniedPath, isPathInside } from "../paths.js";
+import { syncDirectoryPolicyKey } from "../policy/directory.js";
+import { normalizeSyncExclude, sameSyncExclude } from "../policy/exclude.js";
+import type { SyncSelectionConfig } from "../policy/include.js";
+import { mergePathIdentity } from "../policy/path-identity.js";
+import { portableSnapshotSelection } from "../policy/selection.js";
 import { retiredIgnorePolicy } from "../settings/retired-ignore-policy.js";
-import { normalizeSyncExclude, sameSyncExclude } from "../sync/exclude-policy.js";
-import { mergePathIdentity } from "../sync/file-merge-planner.js";
-import { portableSnapshotSelection, type SyncSelectionConfig, syncDirectoryPolicyKey } from "../sync/sync-policy.js";
 import { agentDir } from "./session-paths.js";
 import { isCaseReplacement } from "./snapshot-case-replacement.js";
 import { sessionStorageRoot } from "./snapshot-paths.js";
@@ -52,7 +54,6 @@ export type TransactionOptions = SyncSelectionConfig &
     selectedDeletions?: ReadonlyMap<string, BigIntStats>;
     resolveConfiguredSessionDir?: boolean;
     rejectPendingRecovery?: boolean;
-    reviewedForcePull?: boolean;
   };
 
 export function validateJournalPolicy(journal: TransactionJournalPolicy) {
@@ -242,7 +243,8 @@ export function touchesProtectedTarget(target: string, protectedTargets?: readon
   return protectedTargets?.some(
     (protectedTarget) =>
       mergePathIdentity(target) === mergePathIdentity(protectedTarget) ||
-      isPathInside(mergePathIdentity(target), mergePathIdentity(protectedTarget)),
+      isPathInside(mergePathIdentity(target), mergePathIdentity(protectedTarget)) ||
+      isPathInside(mergePathIdentity(protectedTarget), mergePathIdentity(target)),
   );
 }
 

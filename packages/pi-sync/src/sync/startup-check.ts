@@ -1,18 +1,18 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { loadConfigForCheck, syncCheckConfigFingerprint } from "../settings/config.js";
-import { isMissingConfigError } from "../settings/config-errors.js";
-import { lifecycleActions } from "../settings/lifecycle.js";
-import type { AnySyncConfig } from "../settings/settings-types.js";
-import { snapshotOptionsForContext } from "../snapshot/session-paths.js";
-import { withStateDirectoryAccess } from "../state/state-directory.js";
+import { loadConfigForCheck, syncCheckConfigFingerprint } from "../engine/settings/config.js";
+import { isMissingConfigError } from "../engine/settings/config-errors.js";
+import { lifecycleActions } from "../engine/settings/lifecycle.js";
+import type { AnySyncConfig } from "../engine/settings/settings-types.js";
+import { snapshotOptionsForContext } from "../engine/snapshot/session-paths.js";
+import { withStateDirectoryAccess } from "../engine/state/state-directory.js";
+import { AutomaticStop, hasSyncPeer, startupTransferEnabled } from "../engine/sync/automatic-policy.js";
+import { combineSignals, throwIfAborted } from "../engine/sync/signals.js";
+import { createStartupTimings, type StartupTimingPublisher } from "../engine/sync/startup-timings.js";
+import { errorMessage } from "../engine/sync/sync-errors.js";
+import { safeTerminalText } from "../engine/text.js";
 import { type SyncAttentionController, showStartupDeferral } from "../ui/sync-attention.js";
 import { setSyncStatus } from "../ui/sync-status.js";
-import { safeTerminalText } from "../ui/terminal-text.js";
-import { AutomaticStop, hasSyncPeer, startupTransferEnabled } from "./agent-policy.js";
 import { assertAutomaticRecoveryCleared } from "./local-recovery.js";
-import { combineSignals, throwIfAborted } from "./signals.js";
-import { createStartupTimings, type StartupTimingPublisher } from "./startup-timings.js";
-import { errorMessage } from "./sync-errors.js";
 import type { SyncLoaders } from "./sync-loaders.js";
 
 /** One owned task per extension session, never keyed by the shared headless UI. */
@@ -128,7 +128,7 @@ export function createStartupCheck(
         if (!isCurrent()) throw new DOMException("Session changed", "AbortError");
       };
       const timeout = () => controller.abort(new DOMException("Startup check timed out", "TimeoutError"));
-      let timer = setTimeout(timeout, Math.max(0, Math.ceil(deadline - performance.now()))).unref();
+      const timer = setTimeout(timeout, Math.max(0, Math.ceil(deadline - performance.now()))).unref();
       let config: AnySyncConfig | undefined;
       let checking = false;
       let stopped = false;
@@ -140,7 +140,6 @@ export function createStartupCheck(
       let retryStarted = false;
       let committed = false;
       let waiting: Deferred["reason"] | undefined;
-      let waitDeadline = deadline;
       let stopKind: AutomaticStop["kind"] | undefined;
       const cancelled = () => signal.aborted && controller.signal.reason?.name !== "TimeoutError";
       async function publishResult() {
@@ -160,7 +159,7 @@ export function createStartupCheck(
             sessionId,
             signal: sessionSignal,
             identity: syncCheckConfigFingerprint(config),
-            deadline: waitDeadline,
+            deadline,
             reason: waiting,
             withdraw: queued?.withdraw,
             logTimings,
@@ -197,19 +196,17 @@ export function createStartupCheck(
             if (deferred) {
               await assertAutomaticRecoveryCleared(config);
               checkOwner();
-              const peer = await hasSyncPeer();
+              await hasSyncPeer();
               checkOwner();
               if (performance.now() >= deadline) {
                 stopKind = "skipped";
                 return;
               }
-              if (peer || !ctx.isIdle()) {
+              if (!ctx.isIdle()) {
                 waiting = "peer";
                 return;
               }
               retryStarted = true;
-              clearTimeout(timer);
-              timer = setTimeout(timeout, timeoutMs).unref();
             }
             if (!checking || retryStarted) setSyncStatus(ctx, "sync ...", { activity: "checking" });
             checking = true;
@@ -222,7 +219,7 @@ export function createStartupCheck(
               inspectSync(captured, snapshotOptionsForContext(ctx, captured), signal, undefined, timings),
             );
             checkOwner();
-            const { readStateForConfig, syncStateFingerprint } = await import("../state/sync-state-store.js");
+            const { readStateForConfig, syncStateFingerprint } = await import("../engine/state/sync-state-store.js");
             checkOwner();
             const latest = await loadConfigForCheck(undefined, signal);
             checkOwner();
@@ -281,10 +278,7 @@ export function createStartupCheck(
               checkOwner();
               if (outcome === "deferred") {
                 if (retryStarted) stopKind = "skipped";
-                else {
-                  waiting = "peer";
-                  waitDeadline = performance.now() + timeoutMs;
-                }
+                else waiting = "peer";
               } else if (outcome === "cancelled") stopKind = "unverified";
               else attention.clearObservation();
               return;

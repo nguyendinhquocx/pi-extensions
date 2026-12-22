@@ -50,7 +50,7 @@ if (kind === "starship") {
   owned = timers.find((record) => record.delay === 500);
 } else if (kind === "sync") {
   const { v3S3Settings } = await load("packages/pi-sync/test/helpers.js");
-  const { localConfigPath } = await load("packages/pi-sync/src/settings/config-file.js");
+  const { localConfigPath } = await load("packages/pi-sync/src/engine/settings/config-file.js");
   await writeFile(localConfigPath(), JSON.stringify(v3S3Settings({ automatic: true })));
   const { createStartupCheck } = await load("packages/pi-sync/src/sync/startup-check.js");
   let entered;
@@ -67,8 +67,8 @@ if (kind === "starship") {
   owned = timers[beforeStart];
   await waiting;
 } else if (kind === "fleet") {
-  const { createGroup, FLEET_PROTOCOL_VERSION } = await load("packages/pi-fleet/src/protocol.js");
-  const { FleetTransport } = await load("packages/pi-fleet/src/transport.js");
+  const { createGroup, FLEET_PROTOCOL_VERSION } = await load("packages/pi-fleet/src/peers/protocol/index.js");
+  const { FleetTransport } = await load("packages/pi-fleet/src/peers/transport.js");
   const transport = new FleetTransport({
     group: createGroup(Buffer.alloc(32, 24)),
     baseDirectory: agentDir,

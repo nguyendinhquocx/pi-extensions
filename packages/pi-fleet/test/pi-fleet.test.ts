@@ -3,13 +3,21 @@ import { chmodSync, writeFileSync } from "node:fs";
 import type { EditorHandoff } from "@narumitw/pi-tui-kit";
 import { test, vi } from "vitest";
 import { createMockContext, createMockPi } from "../../../test/support.js";
-import { FleetController, type FleetControllerDependencies } from "../src/fleet-controller.js";
-import { createPiFleetExtension } from "../src/pi-fleet.js";
-import { createGroup, formatInvite } from "../src/protocol.js";
-import { DEFAULT_FLEET_SETTINGS, type FleetSettingsRuntime, type FleetSettingsState } from "../src/settings.js";
+import { createGroup, formatInvite } from "../src/peers/protocol/index.js";
+import { createPiFleetExtension } from "../src/pi/register.js";
+import { DEFAULT_FLEET_SETTINGS, type FleetSettingsRuntime, type FleetSettingsState } from "../src/pi/settings.js";
+import { FleetController, type FleetControllerDependencies } from "../src/sessions/controller.js";
+import type { FleetTerminal, FleetTerminalPort, TerminalPort } from "../src/terminals/registry.js";
 import { fleetDebugFixture } from "./debug-fixture.js";
 
-function dependencies(): FleetControllerDependencies {
+function diagnosticTerminal(assertAvailable: FleetTerminalPort["assertAvailable"]): FleetTerminalPort {
+  return {
+    assertAvailable,
+    spawnSplit: async () => assert.fail("diagnostic must not split"),
+  };
+}
+
+function dependencies(terminals: Partial<Record<FleetTerminal, TerminalPort>> = {}): FleetControllerDependencies {
   return {
     createTransport: (options) => ({
       start: async () => undefined,
@@ -31,23 +39,7 @@ function dependencies(): FleetControllerDependencies {
         manifestPath: "/tmp/pi-fleet-test/endpoint.json",
       },
     }),
-    createTmux: () => ({
-      assertAvailable: async () => "3.4",
-      spawnSplit: async () => ({ terminalId: "%42", version: "3.4" }),
-    }),
-    createGhostty: () => ({
-      assertAvailable: async () => "1.3.1",
-      spawnSplit: async () => ({ terminalId: "child", version: "1.3.1" }),
-    }),
-    createZellij: () => ({
-      assertAvailable: async () => "0.44.3",
-      spawnSplit: async () => ({ terminalId: "terminal_42", version: "0.44.3" }),
-    }),
-    createHerdr: () => ({
-      assertAvailable: async () => "0.9.5",
-      spawnSplit: async () => ({ terminalId: "w1:p42", version: "0.9.5" }),
-    }),
-    createRex: () => assert.fail("Rex must not be selected by this fixture"),
+    createTerminal: (terminal) => terminals[terminal] ?? assert.fail(`unexpected terminal: ${terminal}`),
     resolveInvocation: () => ({ command: "/bin/pi", args: [] }),
     createLauncher: async () => ({
       path: "/tmp/launch.sh",
@@ -59,7 +51,6 @@ function dependencies(): FleetControllerDependencies {
     now: Date.now,
     randomId: (prefix) => `${prefix}_1234567890abcdef`,
     sleep: async () => undefined,
-    launchTimeoutMs: 1,
     environment: {},
   };
 }
@@ -168,6 +159,85 @@ test("fleet menu loads on demand, caches success, retries failure, and suppresse
   await emit(mock, "session_shutdown", { reason: "quit" }, second.ctx);
 });
 
+test("RPC /fleet opens Settings without a detected terminal and reports detection failure only on launch", async () => {
+  const mock = createMockPi();
+  createPiFleetExtension({ controllerDependencies: dependencies(), settingsRuntime: memorySettingsRuntime() })(mock.pi);
+  const choices = ["Settings", undefined, "New Pi session…"];
+  const input = vi.fn(async () => "");
+  const { ctx, notifications } = createMockContext({ mode: "rpc", select: async () => choices.shift(), input });
+  await emit(mock, "session_start", { reason: "startup" }, ctx);
+  await mock.commands.get("fleet")?.handler("", ctx);
+  await emit(mock, "session_shutdown", { reason: "quit" }, ctx);
+  assert.deepEqual(choices, []);
+  assert.equal(input.mock.calls.length, 0);
+  assert.match(notifications.at(-1)?.message ?? "", /could not detect.*Settings/iu);
+});
+
+test.for([
+  { preference: "auto", prefix: "", confirmation: "approve" },
+  { preference: "zmx", prefix: "work-", confirmation: "skip" },
+  { preference: "zmx", prefix: "", confirmation: "decline" },
+] as const)("RPC /fleet launches zmx from $preference: $confirmation", async ({ preference, prefix, confirmation }) => {
+  const mock = createMockPi();
+  const settings = memorySettingsRuntime();
+  settings.get().settings.defaultTerminal = preference;
+  settings.get().settings.confirmSessionLaunch = confirmation !== "skip";
+  const terminalId = `${prefix}pifleet-0123456789abcdef01234567`;
+  const spawnDetached = vi.fn(async () => ({ terminalId, version: "1.0.2" }));
+  const deps = dependencies({ zmx: { assertAvailable: async () => "1.0.2", spawnDetached } });
+  deps.environment = preference === "auto" ? { ZMX_SESSION: "parent" } : { ZMX_SESSION_PREFIX: prefix };
+  const makeTransport = deps.createTransport;
+  deps.createTransport = (options) => ({
+    ...makeTransport(options),
+    listPeers: async () => [
+      {
+        ...options.peer,
+        idle: true,
+        endpointId: "b".repeat(24),
+        sessionId: "child-id",
+        name: "Child",
+        launchId: deps.randomId("launch"),
+      },
+    ],
+  });
+  createPiFleetExtension({ controllerDependencies: deps, settingsRuntime: settings })(mock.pi);
+  const prompts: string[] = [];
+  const confirmations: string[] = [];
+  const { ctx, notifications } = createMockContext({
+    mode: "rpc",
+    select: async (title: string, options: string[]) => {
+      prompts.push(title);
+      return prompts.length === 1 ? options[0] : undefined;
+    },
+    input: async (title: string, hint: string) => {
+      prompts.push(`${title}: ${hint}`);
+      settings.get().settings.defaultTerminal = "tmux";
+      return "";
+    },
+    confirm: async (_title: string, message: string) => {
+      confirmations.push(message);
+      return confirmation === "approve";
+    },
+  });
+  await emit(mock, "session_start", { reason: "startup" }, ctx);
+  await mock.commands.get("fleet")?.handler("", ctx);
+  await emit(mock, "session_shutdown", { reason: "quit" }, ctx);
+  assert.match(prompts[1], /Optional first task.*detached zmx session/u);
+  assert.doesNotMatch(prompts.join("\n"), /split/iu);
+  assert.equal(confirmations.length, confirmation === "skip" ? 0 : 1);
+  if (confirmations.length) assert.match(confirmations[0], /detached zmx session/iu);
+  const message = notifications.at(-1)?.message ?? "";
+  if (confirmation === "decline") {
+    assert.equal(spawnDetached.mock.calls.length, 0);
+    assert.doesNotMatch(message, /ready|attach|split/iu);
+    return;
+  }
+  assert.equal(spawnDetached.mock.calls.length, 1);
+  assert.match(message, /Child.*child-id.*ready.*detached zmx session/u);
+  const command = prefix ? "env -u ZMX_SESSION_PREFIX zmx attach" : "zmx attach";
+  assert.ok(message.endsWith(`\nAttach: ${command} ${terminalId}`));
+});
+
 test("direct invite joins in TUI and RPC but rejects unknown, trailing, JSON, and print input", async () => {
   for (const mode of ["tui", "rpc"] as const) {
     const mock = createMockPi();
@@ -220,12 +290,11 @@ test.skipIf(process.getuid === undefined)(
   async (context) => {
     const fixture = fleetDebugFixture(context);
     await fixture.settings.update({ debug: true });
-    const deps = dependencies();
-    deps.environment = { TMUX: "canary", TMUX_PANE: "%2" };
-    deps.createRex = () => ({
-      assertAvailable: async () => "1.0.1",
-      spawnSplit: async () => assert.fail("diagnostic must not split"),
+    const deps = dependencies({
+      tmux: diagnosticTerminal(async () => "3.4"),
+      rex: diagnosticTerminal(async () => "1.0.1"),
     });
+    deps.environment = { TMUX: "canary", TMUX_PANE: "%2" };
     const makeTransport = deps.createTransport;
     const list = vi.fn(async () => []);
     deps.createTransport = (options) => ({
@@ -289,17 +358,14 @@ test.skipIf(process.getuid === undefined)(
     await fixture.settings.update({ debug: true, defaultTerminal: "tmux" });
     writeFileSync(fixture.logPath, "canary log");
     chmodSync(fixture.logPath, 0o644);
-    const deps = dependencies();
     const { promise: started, resolve: start } = Promise.withResolvers<AbortSignal>();
     const { promise: version, resolve: finish } = Promise.withResolvers<string>();
-    const makeTmux = deps.createTmux;
-    deps.createTmux = () => ({
-      ...makeTmux(),
-      assertAvailable: (signal) => {
+    const deps = dependencies({
+      tmux: diagnosticTerminal((signal) => {
         assert.ok(signal);
         start(signal);
         return version;
-      },
+      }),
     });
     const { ctx, notifications } = createMockContext({ mode: "rpc", hasUI: true });
     const controller = new FleetController(createMockPi().pi, deps, fixture.settings);

@@ -1,5 +1,10 @@
-import { lifecycleActions } from "../settings/lifecycle.js";
-import type { AnySyncConfig, ShutdownAction, StartupAction, SyncPolicySettings } from "../settings/settings-types.js";
+import { lifecycleActions } from "../engine/settings/lifecycle.js";
+import type {
+  AnySyncConfig,
+  ShutdownAction,
+  StartupAction,
+  SyncPolicySettings,
+} from "../engine/settings/settings-types.js";
 import { SHUTDOWN_LABELS, STARTUP_LABELS } from "./sync-behavior.js";
 
 export function lifecycleSummary(config: AnySyncConfig | SyncPolicySettings) {
@@ -30,7 +35,7 @@ function lifecycleEffects(onStartup: StartupAction, onShutdown: ShutdownAction) 
     effects.push("Sync can upload, replace or delete selected files on either side. Resources do not reload.");
   if (onShutdown === "sync")
     effects.push(
-      "Shutdown Sync skips if Pi cannot rule out another registered Pi using this agent directory. It never falls back to Push.",
+      "Shutdown Sync skips if it cannot verify session protection or a required write conflicts with a live session. It never falls back to Push.",
     );
   return effects;
 }

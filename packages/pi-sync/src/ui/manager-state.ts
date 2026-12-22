@@ -1,20 +1,23 @@
 import { stripVTControlCharacters } from "node:util";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import { createSettingsConfigView, syncCheckConfigFingerprint } from "../settings/config.js";
-import { type LocalConfigDocument, readActiveLocalConfigDocumentForRepair } from "../settings/config-file.js";
-import type { AnySyncConfig } from "../settings/settings-types.js";
-import { isCloudflareR2Endpoint } from "../settings/settings-validation.js";
+import { sameSyncExclude } from "../engine/policy/exclude.js";
+import { compareSyncInclude, syncSelectionHasContent } from "../engine/policy/include.js";
+import { createSettingsConfigView, syncCheckConfigFingerprint } from "../engine/settings/config.js";
+import { type LocalConfigDocument, readActiveLocalConfigDocumentForRepair } from "../engine/settings/config-file.js";
+import type { AnySyncConfig } from "../engine/settings/settings-types.js";
+import { isCloudflareR2Endpoint } from "../engine/settings/settings-validation.js";
+import { describeLock } from "../engine/state/lock-policy.js";
 import {
   inspectOperationAvailability,
   type OperationAvailability,
   operationBlocksChanges,
   operationCanRecover,
-} from "../state/operation-availability.js";
-import { readStateForConfig, syncStateFingerprint } from "../state/sync-state-store.js";
-import { sameSyncExclude } from "../sync/exclude-policy.js";
-import { errorMessage } from "../sync/sync-errors.js";
+  transferRecoveryNotice,
+} from "../engine/state/operation-availability.js";
+import { readStateForConfig, syncStateFingerprint } from "../engine/state/sync-state-store.js";
+import { errorMessage } from "../engine/sync/sync-errors.js";
+import { safeTerminalText } from "../engine/text.js";
 import type { StartupObservation } from "../sync/sync-inspection.js";
-import { compareSyncInclude, syncSelectionHasContent } from "../sync/sync-policy.js";
 import { lifecycleSummary } from "./automatic-sync-summary.js";
 import {
   observationMatchesConfig,
@@ -23,7 +26,6 @@ import {
   syncAttentionMatchesConfig,
 } from "./sync-attention.js";
 import { hasAnotherSwitchableSetup } from "./sync-setups-ui.js";
-import { safeTerminalText } from "./terminal-text.js";
 
 export const MAIN_MENU_ACTIONS = [
   "Sync now",
@@ -41,6 +43,7 @@ export interface ManagerDescription {
   operation?: OperationAvailability;
   attention?: SyncAttentionState;
   observation?: StartupObservation;
+  publicationRecovery?: boolean;
   attentionBlocksSync?: boolean;
   attentionReviewDisabled?: boolean;
 }
@@ -99,9 +102,13 @@ export async function describeManagerState(
     const operation = await inspectOperation();
     signal?.throwIfAborted();
     const changesBlocked = operationBlocksChanges(operation);
+    const recovery = transferRecoveryNotice(config, operation);
+    const publicationRecovery = operation.kind === "free" && recovery?.kind === "publication";
+    const operationLines = operationStatusLines(operation);
+    if (recovery) operationLines.push(recovery.message);
     let currentAttention: SyncAttentionState | undefined;
     let alternateUsable = false;
-    if (attention) {
+    if (attention && !publicationRecovery) {
       try {
         const attentionConfig =
           attention.decision.setupName === config.setupName
@@ -126,6 +133,7 @@ export async function describeManagerState(
     const syncState = changesBlocked ? undefined : await readStateForConfig(config).catch(() => undefined);
     signal?.throwIfAborted();
     const currentObservation =
+      !publicationRecovery &&
       observation &&
       observationMatchesConfig(observation, config) &&
       syncState &&
@@ -145,6 +153,7 @@ export async function describeManagerState(
     const ordinaryTitle = [
       "Manage sync",
       `Current sync setup: ${safeTerminalText(config.setupName)}`,
+      ...operationLines,
       `Storage: ${backendStorageDescription(config)}`,
       ...(config.scope ? ["Sync scope: Pi agent directory, with exclusions"] : []),
       ...(syncState?.unresolved?.length
@@ -168,13 +177,16 @@ export async function describeManagerState(
           : ["Remote status: Not checked"]),
       `Last applied snapshot: ${lastAppliedSnapshot}`,
       lifecycleSummary(config).join(" · "),
-      ...(noSyncedContent
+      ...(noSyncedContent && !publicationRecovery
         ? ["", "No included content is selected. Choose included content in Settings before syncing."]
         : []),
     ];
     return {
-      title: (changesBlocked ? ["Manage sync", ...operationStatusLines(operation)] : ordinaryTitle).join("\n"),
-      actions: operationActions(operation, noSyncedContent, canSwitch, mainActions),
+      title: (changesBlocked ? ["Manage sync", ...operationLines] : ordinaryTitle).join("\n"),
+      publicationRecovery,
+      actions: publicationRecovery
+        ? ["Sync now", "View differences", "History"]
+        : operationActions(operation, noSyncedContent, canSwitch, mainActions),
       configReview: { setupName: config.setupName, fingerprint: syncCheckConfigFingerprint(config) },
       operation,
       ...(currentObservation ? { observation: currentObservation } : {}),
@@ -229,25 +241,23 @@ function operationActions(
 function operationStatusLines(operation: OperationAvailability): string[] {
   switch (operation.kind) {
     case "free":
-      return [];
-    case "live": {
-      const command = truncatePlainText(operation.lock.command, 16);
-      return [
-        `Running: ${command} (pid ${operation.lock.pid}). Wait, then refresh; Transfer actions and Settings return.`,
-      ];
-    }
+      return operation.abandoned
+        ? [`Owner exited: ${describeLock(operation.abandoned)} The next transfer rechecks the lock.`]
+        : [];
+    case "live":
+      return [`Running: ${describeLock(operation.lock)} Wait, then refresh.`];
+    case "unverified":
+      return [`Owner unverified: ${describeLock(operation.lock)} Check process access, then refresh.`];
     case "busy":
-      return [
-        "Pi-sync may be starting or finishing. Wait, then refresh; Transfer actions and Settings remain unavailable.",
-      ];
+      return operation.lock
+        ? [`Guard active: ${describeLock(operation.lock)} Wait, then refresh.`]
+        : ["Pi-sync may be starting or finishing. Wait, then refresh."];
     case "recoverable-stale":
       return [
-        "Sync paused: old lock remains. Close other Pi sessions then restore; Transfer actions and Settings return.",
+        `Sync paused: ${describeLock(operation.lock)} Check for pending remote writes before restoring. Transfer actions and Settings return after unlock.`,
       ];
     case "recoverable-unreadable":
-      return [
-        "Sync paused: owner unknown. Close other Pi sessions then restore; Transfer actions and Settings return.",
-      ];
+      return ["Sync paused: owner unknown. Close other Pi sessions and verify no write is pending before restoring."];
     case "inspection-error":
       return ["Lock check failed. Fix path access, then refresh; Transfer actions and Settings remain unavailable."];
   }

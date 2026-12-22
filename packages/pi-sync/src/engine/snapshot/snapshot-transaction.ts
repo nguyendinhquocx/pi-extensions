@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { withSessionWriteProtection } from "../host.js";
+import { checkSessionWrite, withSessionWriteProtection } from "../host.js";
+import { normalizeSyncExclude } from "../policy/exclude.js";
+import { includeFromSelectionConfig } from "../policy/include.js";
+import { mergePathIdentity } from "../policy/path-identity.js";
+import { selectionForSnapshot } from "../policy/selection.js";
 import { syncDirectory, writeJson } from "../state/json-file.js";
 import { withLock } from "../state/lock.js";
 import { syncMutationParents } from "../state/mutation-directory-sync.js";
 import { stateDir } from "../state/state-directory.js";
-import { normalizeSyncExclude } from "../sync/exclude-policy.js";
-import { mergePathIdentity } from "../sync/file-merge-planner.js";
-import { includeFromSelectionConfig, selectionForSnapshot } from "../sync/sync-policy.js";
 import { agentDir, configuredSessionDir } from "./session-paths.js";
 import { agentDirectoryConfiguredSessionDir, scanAgentDirectoryInventory } from "./snapshot.js";
 import { caseReplacementSpelling, coalesceCaseReplacements } from "./snapshot-case-replacement.js";
@@ -68,7 +69,11 @@ const JOURNAL_VERSION = 4;
 class ScopedRemovalError extends Error {}
 
 function protectTransactionWrite<T>(options: TransactionOptions, targets: readonly string[], action: () => Promise<T>) {
-  return withSessionWriteProtection(targets, action, options.reviewedForcePull);
+  return withSessionWriteProtection(targets, async () => {
+    options.validateMutation?.();
+    options.signal?.throwIfAborted();
+    return action();
+  });
 }
 
 export type SkippedSnapshotWrite = SnapshotApplyPlan["writes"][number] & { preimage: string };
@@ -111,8 +116,9 @@ export async function applySnapshotTransaction(
         .filter(([target]) => !scoped || !originalTargets.has(target))
         .map(([target, expected]) => [originalTargets.get(target) ?? target, expected]),
     );
+    const deleted = new Set(coalesced.plan.deletes);
     for (const [target, expected] of scoped ? [] : (options.expectedPreimages ?? [])) {
-      if (originalTargets.has(target) || options.selectedDeletions?.has(target)) continue;
+      if (deleted.has(target) || originalTargets.has(target) || options.selectedDeletions?.has(target)) continue;
       const variants = coalesced.plan.deletes.filter(
         (candidate) =>
           candidate !== target &&
@@ -175,6 +181,9 @@ export async function applySnapshotTransaction(
     const mutationPlan = skipped.length
       ? { ...coalesced.plan, writes: coalesced.plan.writes.filter(({ target }) => !skippedPreimages.has(target)) }
       : coalesced.plan;
+    await checkSessionWrite([...mutationTargets, ...coalesced.replacements.values()]);
+    options.validateMutation?.();
+    options.signal?.throwIfAborted();
     const transaction = await prepareTransaction(
       mutationPlan,
       mutationTargets,
@@ -576,16 +585,14 @@ async function restoreQueuedTransaction(
   options.validateMutation?.();
   options.signal?.throwIfAborted();
 
-  await assertUnexcludedTargets(
-    journal.root,
-    journal.entries.flatMap((entry) => [entry.target, ...(entry.afterTarget ? [entry.afterTarget] : [])]),
-    options,
-  );
+  const targets = journal.entries.flatMap((entry) => [entry.target, ...(entry.afterTarget ? [entry.afterTarget] : [])]);
+  await assertUnexcludedTargets(journal.root, targets, options);
+  if (targets.some((target) => touchesProtectedTarget(target, options.protectedTargets)))
+    throw new Error(
+      "Pending transaction touches the current session; resume a different session before guarded recovery.",
+    );
+  await checkSessionWrite(targets);
   for (const entry of journal.entries) {
-    if (touchesProtectedTarget(entry.target, options.protectedTargets))
-      throw new Error(
-        "Pending transaction touches the current session; resume a different session before guarded recovery.",
-      );
     const { value, before } = await verifyTarget(directory, entry, journal, options);
     if (scoped) {
       await assertNoUnclaimedLegacyStage(directory, entry, options);
