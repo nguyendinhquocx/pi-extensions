@@ -274,8 +274,9 @@ export class RuntimeAuthCoordinator {
 
     try {
       refreshSignal.throwIfAborted();
-      let availableModelIds = readAvailableModelIds(credential);
-      if (!this.overlay.apply(ctx, operation, auth, availableModelIds)) {
+      let availableModelIds = readAvailableModelIds(credential, "availableModelIds");
+      const availableClassifierModelIds = readAvailableModelIds(credential, "availableClassifierModelIds");
+      if (!this.overlay.apply(ctx, operation, auth, availableModelIds, availableClassifierModelIds)) {
         return { status: "inactive", providerId: this.provider.id };
       }
       const applied = await this.controller.apply(ctx, runtimeOverride, runtimeApiKey);
@@ -435,7 +436,9 @@ export class RuntimeAuthCoordinator {
       }
       this.catalogAuthIdentity = authIdentity;
     }
-    return readProviderModels(ctx, this.provider.id).map((model) => model.id);
+    return readProviderModels(ctx, this.provider.id)
+      .filter((model) => isChatModel(model))
+      .map((model) => model.id);
   }
 
   private async rebindRefreshedModel(ctx: ExtensionContext, operation: number): Promise<void> {
@@ -508,9 +511,11 @@ export class RuntimeAuthCoordinator {
       return { status: "inactive", providerId: this.provider.id };
     }
     this.clearCredentialOffer();
+    const availableModelIds = safelyReadAvailableModelIds(credential, "availableModelIds");
+    const availableClassifierModelIds = safelyReadAvailableModelIds(credential, "availableClassifierModelIds");
     let suffix = "";
     try {
-      this.overlay.apply(ctx, operation, {}, credential ? safelyReadAvailableModelIds(credential) : undefined);
+      this.overlay.apply(ctx, operation, {}, availableModelIds, availableClassifierModelIds);
     } catch {
       suffix = " Pi could not apply the fail-closed provider overlay.";
     }
@@ -521,7 +526,6 @@ export class RuntimeAuthCoordinator {
     } catch {
       suffix += " Pi could not apply the fail-closed credential; provider turns will be aborted.";
     }
-    const availableModelIds = credential ? safelyReadAvailableModelIds(credential) : undefined;
     this.availableModelIds = availableModelIds ? new Set(availableModelIds) : undefined;
     return {
       status: "error",
@@ -599,7 +603,7 @@ export class RuntimeAuthCoordinator {
   }
 }
 
-class RuntimeProviderOverlay {
+export class RuntimeProviderOverlay {
   private generation = 0;
   private owned = false;
   private previous: RuntimeProviderConfig | undefined;
@@ -620,13 +624,20 @@ class RuntimeProviderOverlay {
     return generation === this.generation;
   }
 
-  apply(ctx: ExtensionContext, generation: number, auth: ModelAuth, availableModelIds?: readonly string[]): boolean {
+  apply(
+    ctx: ExtensionContext,
+    generation: number,
+    auth: ModelAuth,
+    availableModelIds?: readonly string[],
+    availableClassifierModelIds?: readonly string[],
+  ): boolean {
     if (generation !== this.generation) return false;
     const needsOverlay =
       this.provider.requiresApiKeyBridge ||
       auth.baseUrl !== undefined ||
       (auth.headers !== undefined && Object.keys(auth.headers).length > 0) ||
-      availableModelIds !== undefined;
+      availableModelIds !== undefined ||
+      availableClassifierModelIds !== undefined;
     if (!needsOverlay) {
       if (this.owned) this.remove(ctx, generation);
       return true;
@@ -643,7 +654,7 @@ class RuntimeProviderOverlay {
       this.baseModels = readProviderModels(ctx, this.provider.id);
     }
 
-    const next = this.buildConfig(auth, availableModelIds);
+    const next = this.buildConfig(auth, availableModelIds, availableClassifierModelIds);
     if (Object.keys(next).length === 0 && !this.owned) return true;
     this.replaceConfig(ctx, this.owned ? this.applied : current, next);
     this.owned = true;
@@ -665,15 +676,23 @@ class RuntimeProviderOverlay {
     this.reset();
   }
 
-  private buildConfig(auth: ModelAuth, availableModelIds?: readonly string[]): RuntimeProviderConfig {
+  private buildConfig(
+    auth: ModelAuth,
+    availableModelIds?: readonly string[],
+    availableClassifierModelIds?: readonly string[],
+  ): RuntimeProviderConfig {
     const next: RuntimeProviderConfig = { ...(this.previous ?? {}) };
     if (this.provider.requiresApiKeyBridge) next.apiKey = this.fallbackApiKey;
     if (auth.baseUrl) next.baseUrl = auth.baseUrl;
     if (auth.headers) next.headers = mergeConfigHeaders(this.previous?.headers, auth.headers);
-    if (availableModelIds) {
-      const allowed = new Set(availableModelIds);
+    if (availableModelIds || availableClassifierModelIds) {
+      const allowedModels = availableModelIds ? new Set(availableModelIds) : undefined;
+      const allowedClassifiers = availableClassifierModelIds ? new Set(availableClassifierModelIds) : undefined;
       next.models = (this.baseModels ?? [])
-        .filter((model) => allowed.has(model.id))
+        .filter((model) => {
+          const allowed = isClassifierModel(model) ? allowedClassifiers : allowedModels;
+          return !allowed || allowed.has(model.id);
+        })
         .map((model) => (auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model));
     }
     return next;
@@ -806,27 +825,60 @@ function replaceModelDefinition(target: object, source: object): void {
   }
 }
 
-function readProviderModels(ctx: ExtensionContext, providerId: string): NonNullable<RuntimeProviderConfig["models"]> {
+const PROVIDER_MODEL_TYPES = ["chat", "image", "classifier"] as const;
+
+function readRegistryModels(ctx: ExtensionContext, providerId: string): readonly Record<string, unknown>[] {
   const registry = ctx.modelRegistry as unknown as {
+    getModelsOfType?: (type: string, provider?: string) => readonly Record<string, unknown>[];
     getAll?: () => readonly Record<string, unknown>[];
   };
-  const models = typeof registry.getAll === "function" ? registry.getAll() : [];
-  return models
+  if (typeof registry.getModelsOfType === "function") {
+    const getModelsOfType = registry.getModelsOfType.bind(registry);
+    return PROVIDER_MODEL_TYPES.flatMap((type) =>
+      getModelsOfType(type, providerId).map((model) => (type === "chat" ? model : { ...model, type })),
+    );
+  }
+  return typeof registry.getAll === "function" ? registry.getAll() : [];
+}
+
+function isClassifierModel(model: { type?: unknown }): boolean {
+  return model.type === "classifier";
+}
+
+function isChatModel(model: { type?: unknown }): boolean {
+  return model.type === undefined || model.type === "chat";
+}
+
+export function readProviderModels(
+  ctx: ExtensionContext,
+  providerId: string,
+): NonNullable<RuntimeProviderConfig["models"]> {
+  return readRegistryModels(ctx, providerId)
     .filter((model) => model.provider === providerId && typeof model.id === "string")
-    .map((model) => ({
-      id: String(model.id),
-      name: typeof model.name === "string" ? model.name : String(model.id),
-      ...(typeof model.api === "string" ? { api: model.api as never } : {}),
-      ...(typeof model.baseUrl === "string" ? { baseUrl: model.baseUrl } : {}),
-      reasoning: model.reasoning === true,
-      ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap as never } : {}),
-      input: Array.isArray(model.input) ? (model.input as ("text" | "image")[]) : ["text"],
-      cost: (model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }) as never,
-      contextWindow: typeof model.contextWindow === "number" ? model.contextWindow : 0,
-      maxTokens: typeof model.maxTokens === "number" ? model.maxTokens : 0,
-      ...(model.headers ? { headers: model.headers as Record<string, string> } : {}),
-      ...(model.compat ? { compat: model.compat as never } : {}),
-    }));
+    .map((model) => {
+      if (!isChatModel(model)) {
+        return {
+          ...model,
+          id: String(model.id),
+          name: typeof model.name === "string" ? model.name : String(model.id),
+        } as NonNullable<RuntimeProviderConfig["models"]>[number];
+      }
+      return {
+        ...model,
+        id: String(model.id),
+        name: typeof model.name === "string" ? model.name : String(model.id),
+        ...(typeof model.api === "string" ? { api: model.api as never } : {}),
+        ...(typeof model.baseUrl === "string" ? { baseUrl: model.baseUrl } : {}),
+        reasoning: model.reasoning === true,
+        ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap as never } : {}),
+        input: Array.isArray(model.input) ? (model.input as ("text" | "image")[]) : ["text"],
+        cost: (model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }) as never,
+        contextWindow: typeof model.contextWindow === "number" ? model.contextWindow : 0,
+        maxTokens: typeof model.maxTokens === "number" ? model.maxTokens : 0,
+        ...(model.headers ? { headers: model.headers as Record<string, string> } : {}),
+        ...(model.compat ? { compat: model.compat as never } : {}),
+      };
+    });
 }
 
 function readHeader(
@@ -911,23 +963,28 @@ function validateModelAuth(auth: unknown, provider: AccountProviderAdapter): str
   return RUNTIME_HEADER_AUTH_SELECTOR;
 }
 
-function readAvailableModelIds(credential: StoredCredential): string[] | undefined {
+type ModelIdListKey = "availableModelIds" | "availableClassifierModelIds";
+
+function readAvailableModelIds(credential: StoredCredential, key: ModelIdListKey): string[] | undefined {
   if (credential.type === "api_key") return undefined;
-  if (!Object.hasOwn(credential, "availableModelIds")) return undefined;
-  const value = credential.availableModelIds;
+  if (!Object.hasOwn(credential, key)) return undefined;
+  const value = (credential as Record<string, unknown>)[key];
   if (
     !Array.isArray(value) ||
     value.length > 1_000 ||
     !value.every((id) => typeof id === "string" && id.length > 0 && id.length <= 256)
   ) {
-    throw new Error("OAuth credential has invalid availableModelIds metadata.");
+    throw new Error(`OAuth credential has invalid ${key} metadata.`);
   }
   return [...new Set(value)];
 }
 
-function safelyReadAvailableModelIds(credential: StoredCredential): string[] | undefined {
+function safelyReadAvailableModelIds(
+  credential: StoredCredential | undefined,
+  key: ModelIdListKey,
+): string[] | undefined {
   try {
-    return readAvailableModelIds(credential);
+    return credential ? readAvailableModelIds(credential, key) : undefined;
   } catch {
     return undefined;
   }
