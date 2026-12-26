@@ -1,5 +1,19 @@
 # @narumitw/pi-codex-compact
 
+## 0.57.2
+
+### Patch Changes
+
+- [#2389](https://github.com/narumiruna/pi-extensions/pull/2389) [`dd22f21`](https://github.com/narumiruna/pi-extensions/commit/dd22f2191fa106f0a2ebe45d1fae0ee2b429999c) Thanks [@narumiruna](https://github.com/narumiruna)! - Bound the account check for ready async checkpoints and stop waiting for credentials or a stalled provider when compaction is cancelled or times out. Keep checkpoint recovery available after a foreground request times out.
+
+## 0.57.1
+
+### Patch Changes
+
+- [#2382](https://github.com/narumiruna/pi-extensions/pull/2382) [`d75c3f9`](https://github.com/narumiruna/pi-extensions/commit/d75c3f952e807ae90bf85b8cabb7403b25560881) Thanks [@narumiruna](https://github.com/narumiruna)! - Use Pi's text extraction helper in Codex Compact, Codex Voice, Illustrate, and Starship without changing separators. Files uses Pi's page navigation when available and keeps the same keybindings and page size on older hosts. Subagents uses Pi's RPC types and model output limits.
+- Updated dependencies [[`f830362`](https://github.com/narumiruna/pi-extensions/commit/f830362deb079215b7b76ec9835ff57c738f9119), [`cabdf09`](https://github.com/narumiruna/pi-extensions/commit/cabdf098c0ed3ac21f61016a2e56575bc8dbf295)]:
+  - @narumitw/pi-tui-kit@0.80.1
+
 ## 0.57.0
 
 ### Minor Changes

@@ -9,6 +9,7 @@ import {
   formatConfiguredSegment,
   formatToolActivity,
   type RuntimeState,
+  renderExtensionStatusline,
   renderStatusline,
   truncateModel,
 } from "../src/render.js";
@@ -65,7 +66,10 @@ test("powerline renderer preserves configured segment order across repeated bloc
 });
 
 test("Tokyo Night default retains the exact powerline colors", () => {
-  const rendered = renderPowerlineStatusline(300, [segment("model", "model", "header")], createDefaultConfig());
+  const config = createDefaultConfig();
+  const items = [segment("model", "model", "header")];
+  const rendered = renderPowerlineStatusline(300, items, config);
+  assert.equal(renderPowerlineStatusline(300, items, { ...config, powerlineDecorations: true }), rendered);
   assert.equal(
     rendered,
     "\u001b[38;2;163;174;210m░▒▓\u001b[0m" +
@@ -111,6 +115,189 @@ test("empty custom palette renders without ANSI color fallback", () => {
   );
   assert.equal(rendered, "░▒▓ model cwd");
   assert.equal(powerlineExtensionSeparator({} as Theme, "custom"), " • ");
+});
+
+test("undecorated rows use the same separator inside and across blocks and fit their actual width", () => {
+  const config = createDefaultConfig();
+  config.powerlineDecorations = false;
+  config.separator = "bar";
+  const items = [segment("provider", "A", "header"), segment("model", "B", "header"), segment("cwd", "C", "directory")];
+  const compact = renderPowerlineStatusline(10, items, config);
+  assert.equal(plain(compact), " A │ B │ C");
+  assert.equal((compact.match(/48;2;/gu) ?? []).length, 2);
+  assert.equal(plain(renderPowerlineStatusline(9, items, config)), " B │ C");
+  config.separator = "powerline";
+  config.density = "cozy";
+  const rows = renderPowerlineStatusline(80, [...items, { name: "line_break" }, ...items], config);
+  assert.deepEqual(plain(rows).split("\n"), ["  A    B    C ", "  A    B    C "]);
+});
+
+function extensionFixture() {
+  const statuses = new Map([["build", "waiting"]]);
+  const config = createDefaultConfig();
+  config.extensionStatusIcons = { build: "", check: "!" };
+  const theme = {
+    fg: (color, text) => `${ESCAPE}[${color === "warning" ? 33 : 90}m${text}${ESCAPE}[39m`,
+  } as Theme;
+  const footerData: ReadonlyFooterDataProvider = {
+    getGitBranch: () => null,
+    getExtensionStatuses: () => statuses,
+    getAvailableProviderCount: () => 0,
+    onBranchChange: () => () => undefined,
+  };
+  const runtime: RuntimeState = {
+    turnCount: 0,
+    activeTools: new Map(),
+    isStreaming: false,
+    thinkingLevel: "off",
+    duplicateExtensions: [],
+    extensionStatusIconAliases: new Map(),
+  };
+  const render = (width = 80, main = "") => renderExtensionStatusline(width, footerData, theme, config, runtime, main);
+  return { config, statuses, render, runtime };
+}
+
+test("extension status defaults stay independent of decorations and apply when no data segment exists", () => {
+  const { config, render } = extensionFixture();
+  const expected = [`${ESCAPE}[90mwaiting${ESCAPE}[39m`];
+  assert.deepEqual(render(), expected);
+  config.powerlineDecorations = false;
+  config.extensionStatusStyle = "default";
+  assert.deepEqual(render(), expected);
+  config.extensionStatusStyle = "inherit";
+  config.segments = ["line_break"];
+  assert.deepEqual(render(), expected);
+});
+
+test("inherited rows use the first configured block even when tools are idle and custom colors are retained", () => {
+  const { config, render, statuses } = extensionFixture();
+  config.extensionStatusStyle = "inherit";
+  config.segments = ["line_break", "tools", "model"];
+  config.palettePreset = "ocean";
+  config.palette.tools = { fg: "#010203" };
+  config.density = "cozy";
+  statuses.set("build", "waiting pending");
+  const lines = render(14);
+  assert.deepEqual(lines.map(plain), ["░▒▓  waiting ", "░▒▓  pending "]);
+  assert.ok(lines.every((line) => backgroundColor(line) === "#23475b"));
+  config.palettePreset = "custom";
+  config.powerlineDecorations = false;
+  statuses.set("build", "waiting");
+  const main = renderPowerlineStatusline(80, [segment("tools", "waiting", "runtime")], config);
+  assert.equal(main, `${ESCAPE}[38;2;1;2;3m  waiting ${ESCAPE}[0m`);
+  assert.deepEqual(render(), [main]);
+  config.palette.model = { fg: "#040506" };
+  const items = [segment("tools", "waiting", "runtime"), segment("model", "model", "header")];
+  const row = renderPowerlineStatusline(80, items, config);
+  assert.equal(plain(row), "  waiting  model ");
+  assert.doesNotMatch(row, /48;/u);
+});
+
+test("cozy padding keeps its inherited background after an unclosed status color", () => {
+  const { config, statuses, render } = extensionFixture();
+  config.extensionStatusStyle = "inherit";
+  config.density = "cozy";
+  statuses.set("build", `${ESCAPE}[41mwaiting`);
+  const colors = `${ESCAPE}[38;2;9;12;12;48;2;163;174;210m`;
+  for (const decorated of [true, false]) {
+    config.powerlineDecorations = decorated;
+    const width = decorated ? 14 : 10;
+    const [line] = render(width);
+    assert.equal(visibleWidth(line), width);
+    assert.ok(line.includes(`${ESCAPE}[41mwaiting${ESCAPE}[0m${colors} ${ESCAPE}[0m`));
+  }
+
+  config.palettePreset = "custom";
+  config.palette.model = {};
+  assert.deepEqual(render(), [`  ${ESCAPE}[41mwaiting${ESCAPE}[0m `]);
+});
+
+test("inherited blocks restore colors after warnings and separators and keep inline PR links hidden", () => {
+  const { config, statuses, render } = extensionFixture();
+  config.extensionStatusStyle = "inherit";
+  config.segments = ["model"];
+  statuses.set("build", `waiting${ESCAPE}[0m`);
+  statuses.set("check", "error");
+  const link = `${ESCAPE}]8;;https://example.org/pull/1\u0007#1${ESCAPE}]8;;\u0007`;
+  statuses.set("github-pr", `PR ${link}: merged`);
+  assert.ok(render().join("").includes(link));
+  const [line = ""] = render(80, `${link} · merged`);
+  assert.equal(plain(line), "░▒▓ waiting • ! error");
+  const colors = `${ESCAPE}[38;2;9;12;12;48;2;163;174;210m`;
+  const foreground = `${ESCAPE}[38;2;9;12;12m`;
+  assert.ok(
+    line.includes(`waiting${ESCAPE}[0m${colors} • ${ESCAPE}[33m!${ESCAPE}[39m${foreground} ${ESCAPE}[33merror`),
+  );
+});
+
+test("an inherited status cannot color the separator or the next status", () => {
+  const { config, statuses, render } = extensionFixture();
+  config.extensionStatusStyle = "inherit";
+  statuses.set("build", `${ESCAPE}[41merror`);
+  statuses.set("check", "running");
+
+  const [line] = render();
+  assert.equal(plain(line), "░▒▓ error • ! running");
+  const colors = `${ESCAPE}[38;2;9;12;12;48;2;163;174;210m`;
+  assert.ok(line.includes(`${ESCAPE}[0m${colors} • ${ESCAPE}[90m!`));
+});
+
+test("inherited rows keep muted icon colors for plain and compact statuses", () => {
+  const { config, render, runtime } = extensionFixture();
+  config.extensionStatusStyle = "inherit";
+  config.extensionStatusIcons.build = "◎";
+  const icon = `${ESCAPE}[90m◎${ESCAPE}[39m${ESCAPE}[38;2;9;12;12m`;
+  assert.ok(render()[0].includes(`${icon} waiting`));
+
+  runtime.extensionStatusMetadata = {
+    get: (_key, value) => ({ value, activity: "checking" }),
+    reconcile: vi.fn(),
+    dispose: vi.fn(),
+  };
+  assert.ok(render()[0].includes(`${icon} …`));
+});
+
+test("inherited rows restore only the colors reset by each SGR sequence", () => {
+  const { config, statuses, render } = extensionFixture();
+  config.extensionStatusStyle = "inherit";
+  const fg = "38;2;9;12;12";
+  const bg = "48;2;163;174;210";
+  const both = `${fg};${bg}`;
+  for (const [params, restored] of [
+    ["39;49", both],
+    ["49;22;39", both],
+    ["", both],
+    ["22;39", fg],
+    ["0;31", bg],
+    ["49;44", ""],
+    ["39;48;2;0;39;49", fg],
+    ["38;5;49", ""],
+    ["58;2;0;39;49", ""],
+    ["0;38:2::39:49:0", bg],
+  ]) {
+    const sequence = `${ESCAPE}[${params}m`;
+    statuses.set("build", `waiting${sequence} next`);
+    const expected = restored ? `${ESCAPE}[${restored}m` : "";
+    assert.ok(render()[0].includes(`waiting${sequence}${expected} next`), params);
+  }
+
+  statuses.set("build", `error ${ESCAPE}[44mhighlight${ESCAPE}[49m tail`);
+  assert.ok(render()[0].includes(`${ESCAPE}[33merror ${ESCAPE}[44mhighlight${ESCAPE}[49m${ESCAPE}[${bg}m tail`));
+});
+
+test("inherited rows preserve wide glyphs when framing would leave too little space", () => {
+  const { config, statuses, render } = extensionFixture();
+  config.extensionStatusStyle = "inherit";
+  statuses.set("build", "界🤖a");
+  for (let width = 0; width <= 12; width++) {
+    const lines = render(width);
+    assert.ok(lines.every((line) => visibleWidth(line) <= width));
+    const bodies = lines.map((line) => plain(line).replace(/[░▒▓ ]/gu, ""));
+    assert.ok(bodies.every(Boolean));
+    assert.equal(bodies.join(""), width === 0 ? "" : width === 1 ? "a" : "界🤖a");
+  }
+  statuses.clear();
+  assert.deepEqual(render(), []);
 });
 
 test("different final segment colors retain the powerline transition", () => {
