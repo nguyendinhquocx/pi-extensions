@@ -1,6 +1,6 @@
 {
   "name": "@narumitw/pi-goal",
-  "version": "0.58.4",
+  "version": "0.59.0",
   "description": "Pi extension for autonomous single-objective /goal completion.",
   "type": "module",
   "license": "MIT",
@@ -22,7 +22,7 @@
     "LICENSE"
   ],
   "imports": {
-    "#summary-template": "./templates/summary.md"
+    "#report-template": "./templates/report.md"
   },
   "pi": {
     "extensions": [
