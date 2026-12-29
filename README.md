@@ -210,8 +210,10 @@ Hook installation is explicit; `npm install` does not install Git hooks.
 
 See [`prek.toml`](./prek.toml) for the hook order and file filters. Use `/delete-comment [source path]`
 in a trusted Pi checkout to review every source comment in scope and shrink the
-[source comment baseline](./docs/source-comments.md).
-The source comment check runs in the local pre-commit hook, not in CI.
+[source comment baseline](./scripts/source-comments-baseline.txt).
+For a manual review, run `node scripts/check-source-comments.mjs --list` before editing
+and `node scripts/check-source-comments.mjs --prune` after removing comments.
+Stage the baseline with the source changes. The check runs in the local pre-commit hook, not in CI.
 CI still runs the README linter. For a local README check, run `uv run scripts/check_readmes.py`.
 See the [extension guide](./docs/extension-conventions.md) and [settings guide](./docs/extension-settings.md) when changing extension behavior.
 Run `prek run --all-files` to run all hooks manually, or select one by ID, such as
@@ -233,8 +235,7 @@ does not stage them automatically.
 
 See [test performance and isolation](./docs/test-performance.md) for package timing reports,
 cache behavior, and the reviewed shared-module test boundary.
-The [terminal and provider handoff](./docs/verification/terminal-and-provider-handoff.md) retains
-unverified external checks from completed UI changes.
+
 CI and release use `npm ci` with strict dependency script review. New dependency resolution
 applies a three-day minimum age except for `@narumitw/pi-tui-kit` and packages in the
 `@earendil-works` scope. See [dependency installation policy](./docs/dependency-installation.md)
