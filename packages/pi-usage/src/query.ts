@@ -1,9 +1,8 @@
-import { randomBytes } from "node:crypto";
 import { type ExtensionContext, readStoredCredential } from "@earendil-works/pi-coding-agent";
 import { resolveAnthropicUsageAuth } from "./anthropic-auth.js";
 import { asObject } from "./as-object.js";
 import { createUsageAuthGuard, type UsageAuthLifecycle } from "./auth-resolution-guard.js";
-import { abortError, errorMessage, fingerprintResolvedAuth, redactUsageError } from "./core.js";
+import { abortError, errorMessage, fingerprintResolvedAuth, redactUsageError, UsageRateLimitError } from "./core.js";
 import { fallbackOAuthCredentialCandidates, type OAuthCredentialCandidateReader } from "./oauth-credential-source.js";
 import { isBoundedProviderId } from "./provider-id.js";
 import { type AnthropicUsagePayload, normalizeAnthropicUsagePayload } from "./providers/anthropic.js";
@@ -14,6 +13,11 @@ import { commandCodeOrgId, normalizeCommandCodeUsagePayload } from "./providers/
 import { normalizeDeepSeekBalancePayload } from "./providers/deepseek.js";
 import { createFireworksAdapter } from "./providers/fireworks.js";
 import { normalizeGitHubCopilotUsagePayload } from "./providers/github-copilot.js";
+import {
+  type GoogleAIUltraUsagePayload,
+  normalizeGoogleAIUltraUsagePayload,
+  resolveGoogleAIUltraUsageAuth,
+} from "./providers/google-ai-ultra.js";
 import { normalizeKimiCodingUsagePayload } from "./providers/kimi-coding.js";
 import { type MiniMaxProviderId, miniMaxUsageKind, normalizeMiniMaxUsagePayload } from "./providers/minimax.js";
 import {
@@ -74,6 +78,8 @@ const COMMAND_CODE_SUBSCRIPTIONS_URL = `${COMMAND_CODE_API_ORIGIN}/alpha/billing
 const COMMAND_CODE_USAGE_SUMMARY_URL = `${COMMAND_CODE_API_ORIGIN}/alpha/usage/summary`;
 const DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance";
 const GITHUB_COPILOT_USAGE_URL = "https://api.github.com/copilot_internal/user";
+const GOOGLE_AI_ULTRA_API_ORIGIN = "https://generativelanguage.googleapis.com";
+const GOOGLE_AI_ULTRA_USAGE_URL = `${GOOGLE_AI_ULTRA_API_ORIGIN}/v1alpha:getUsagePerUserQuota`;
 const OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key";
 const VERCEL_AI_GATEWAY_CREDITS_URL = "https://ai-gateway.vercel.sh/v1/credits";
 const OPENCODE_GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
@@ -100,6 +106,7 @@ const XAI_CLIENT_HEADERS = Object.freeze({
 });
 const MAX_SUCCESS_BODY_BYTES = 64 * 1024;
 const MAX_ERROR_BODY_BYTES = 4 * 1024;
+const METADATA_HEADERS = new Set(["dnt", "x-debug", "x-title"]);
 
 const SAME_ORIGIN_ALIAS_POLICIES: ReadonlyMap<string, { origin: string; localOnly?: true }> = new Map([
   ["anthropic", { origin: new URL(ANTHROPIC_USAGE_URL).origin }],
@@ -122,7 +129,9 @@ const SAME_ORIGIN_ALIAS_POLICIES: ReadonlyMap<string, { origin: string; localOnl
   ["zai-coding-cn", { origin: "https://open.bigmodel.cn" }],
 ]);
 
-export const AUTH_FINGERPRINT_SALT = randomBytes(32);
+export const AUTH_FINGERPRINT_SALT = Buffer.from("@narumitw/pi-usage");
+const MIN_RATE_LIMIT_DELAY_MS = 30_000;
+const DEFAULT_RATE_LIMIT_DELAY_MS = 5 * 60_000;
 
 export const SUPPORTED_ADAPTERS: readonly UsageProviderAdapter[] = [
   {
@@ -219,6 +228,31 @@ export const SUPPORTED_ADAPTERS: readonly UsageProviderAdapter[] = [
         "GitHub Copilot usage endpoint",
       );
       return normalizeGitHubCopilotUsagePayload(payload as GitHubCopilotUsagePayload, Date.now());
+    },
+  },
+  {
+    id: "google-ai-ultra",
+    displayName: "Google AI Ultra",
+    semantics: {
+      kind: "consumer-subscription",
+      label: "Google AI Ultra subscription quota",
+    },
+    async query(auth, signal, timeoutMs, guard) {
+      if (!guard) throw new Error("Google AI Ultra usage requires request-boundary revalidation.");
+      const startedAt = Date.now();
+      await guard();
+      signal.throwIfAborted();
+      const payload = (await fetchProviderJson(
+        GOOGLE_AI_ULTRA_USAGE_URL,
+        auth,
+        signal,
+        remainingTimeout(timeoutMs, startedAt, "fetching Google AI Ultra usage"),
+        "Google AI Ultra usage endpoint",
+        { redirect: "error" },
+      )) as GoogleAIUltraUsagePayload;
+      await guard();
+      signal.throwIfAborted();
+      return normalizeGoogleAIUltraUsagePayload(payload, Date.now());
     },
   },
   {
@@ -691,10 +725,12 @@ export async function resolveUsageAuth(
           : redactUsageError(result.error),
       );
     if (isAlias) checkModelAuthOrigin(result);
-    return adapter.id === "openai" || adapter.id === "anthropic" || authorizationFrom(result) ? result : undefined;
+    return ["openai", "anthropic", "google-ai-ultra"].includes(adapter.id) || authorizationFrom(result)
+      ? result
+      : undefined;
   };
   const resolveSelectedAuthLast =
-    isAlias || ["anthropic", "deepseek", "minimax", "minimax-cn", "openai"].includes(adapter.id);
+    isAlias || ["anthropic", "deepseek", "google-ai-ultra", "minimax", "minimax-cn", "openai"].includes(adapter.id);
   if (!virtualModel && !resolveSelectedAuthLast) modelAuth = await guard.wait(resolveCurrentModelAuth);
   if (typeof registry.getProviderAuth !== "function") {
     throw new Error("pi-usage requires Pi 0.81.0 or newer to validate resolved provider auth.");
@@ -723,13 +759,25 @@ export async function resolveUsageAuth(
         providerResult?.auth.baseUrl ??
         (isAlias ? aliasBaseUrl : provider?.baseUrl) ??
         model.baseUrl);
-    const redactionInputs = [
-      preservedAuth.apiKey,
-      ...Object.values(preservedAuth.headers ?? {}),
-      ...Object.values(env ?? {}),
-      modelAuth?.apiKey,
-      ...Object.values(modelAuth?.headers ?? {}),
-    ].filter((value): value is string => typeof value === "string" && value.length > 0);
+    const requestAuthorization = headerValue(resolved.headers, "Authorization")?.trim();
+    const credentials = new Set(
+      [
+        ...resolved.secrets,
+        requestAuthorization,
+        bearerToken(requestAuthorization),
+        preservedAuth.apiKey,
+        modelAuth?.apiKey,
+        ...Object.values(env ?? {}),
+      ].filter((value): value is string => typeof value === "string" && value.length > 0),
+    );
+    const redactions = new Set(credentials);
+    for (const headers of [preservedAuth.headers, modelAuth?.headers]) {
+      for (const [name, value] of Object.entries(headers ?? {})) {
+        if (!value) continue;
+        redactions.add(value);
+        if (!METADATA_HEADERS.has(name.toLowerCase())) credentials.add(value);
+      }
+    }
     const finalized = {
       ...resolved,
       ...(aliasRegistration
@@ -745,7 +793,8 @@ export async function resolveUsageAuth(
       ...(env ? { env: { ...env } } : {}),
       ...(source ? { source } : {}),
       effectiveBaseUrl,
-      secrets: [...new Set([...resolved.secrets, ...redactionInputs])],
+      secrets: [...redactions],
+      cacheSecrets: [...credentials],
       fingerprint: fingerprintResolvedAuth(
         {
           apiKey: resolved.apiKey,
@@ -811,6 +860,15 @@ export async function resolveUsageAuth(
     if (!offered.ok) throw new Error("xAI OAuth credential discovery failed closed.");
     return finalize(resolveXaiUsageAuth(auth, model, salt, offered.candidates));
   }
+  if (adapter.id === "google-ai-ultra") {
+    if (providerResult?.source !== "OAuth" || (currentModel && !modelAuth)) {
+      throw new Error("Google AI Ultra usage requires OAuth Bearer authentication.");
+    }
+    const offered = await guard.wait(() =>
+      candidateReader ? candidateReader(ctx, pid) : fallbackOAuthCredentialCandidates(pid, credentialReader),
+    );
+    return finalize(resolveGoogleAIUltraUsageAuth(auth, providerResult.auth, model, offered));
+  }
   if (adapter.id === "deepseek") {
     const resolvedAuthorization = authorizationFrom(auth);
     const access = bearerToken(resolvedAuthorization);
@@ -834,9 +892,12 @@ export async function resolveUsageAuth(
   const authorization = authorizationFrom(auth);
   if (!authorization) return undefined;
   const headers = { Authorization: authorization };
-  const secrets = [auth.apiKey, headerValue(auth.headers, "Authorization"), authorization].filter(
-    (value): value is string => Boolean(value),
-  );
+  const secrets = [
+    auth.apiKey,
+    headerValue(auth.headers, "Authorization"),
+    authorization,
+    bearerToken(authorization),
+  ].filter((value): value is string => Boolean(value));
   return finalize({
     apiKey: auth.apiKey,
     headers,
@@ -897,7 +958,8 @@ export async function queryProviderUsage(
       (error instanceof Error && error.name === "UsageStaleContextError")
     )
       throw error;
-    throw new Error(redactUsageError(errorMessage(error), auth.secrets));
+    const message = redactUsageError(errorMessage(error), auth.secrets);
+    throw error instanceof UsageRateLimitError ? new UsageRateLimitError(message, error.retryAt) : new Error(message);
   }
 }
 
@@ -959,6 +1021,12 @@ function candidateModels(ctx: ExtensionContext, providerId: string): PiModel[] {
   return candidates;
 }
 
+export function rateLimitRetryAt(retryAfter: string | null, now = Date.now()): number {
+  const value = retryAfter?.trim() ?? "";
+  const delayMs = /^\d+$/u.test(value) ? Number(value) * 1_000 : Date.parse(value) - now;
+  return now + (delayMs > 0 ? Math.max(MIN_RATE_LIMIT_DELAY_MS, delayMs) : DEFAULT_RATE_LIMIT_DELAY_MS);
+}
+
 export async function fetchProviderJson(
   url: string,
   auth: ResolvedUsageAuth,
@@ -1017,11 +1085,16 @@ export async function fetchProviderJson(
     );
     if (controller.signal.aborted) throw Object.assign(new Error("Usage query aborted."), { name: "AbortError" });
     const responseError = request.responseError?.(response.status, text);
-    if (responseError) throw new Error(responseError);
-    if (!response.ok) {
-      throw new Error(
-        `${description} returned ${response.status} ${response.statusText}: ${redactUsageError(text, auth.secrets)}`,
-      );
+    if (responseError || !response.ok) {
+      const message =
+        responseError ||
+        `${description} returned ${response.status} ${response.statusText}: ${redactUsageError(text, auth.secrets)}`;
+      if (response.status === 429) {
+        const retryAt = rateLimitRetryAt(response.headers.get("retry-after"));
+        auth.onRateLimit?.(retryAt);
+        throw new UsageRateLimitError(message, retryAt);
+      }
+      throw new Error(message);
     }
     let parsed: unknown;
     try {
@@ -1304,6 +1377,7 @@ function hasOfficialUrlOrigin(value: string, providerId: string): boolean {
     if (providerId === "command-code") return url.origin === COMMAND_CODE_API_ORIGIN;
     if (providerId === "deepseek") return url.origin === "https://api.deepseek.com";
     if (providerId === "fireworks") return url.origin === "https://api.fireworks.ai";
+    if (providerId === "google-ai-ultra") return url.origin === GOOGLE_AI_ULTRA_API_ORIGIN;
     if (providerId === "openrouter") return url.origin === "https://openrouter.ai";
     if (providerId === "vercel-ai-gateway") return url.origin === "https://ai-gateway.vercel.sh";
     if (providerId === "opencode-go") return url.origin === "https://opencode.ai";

@@ -1,5 +1,19 @@
 # @narumitw/pi-tui-kit
 
+## 0.81.1
+
+### Patch Changes
+
+- [#2459](https://github.com/narumiruna/pi-extensions/pull/2459) [`868a2bd`](https://github.com/narumiruna/pi-extensions/commit/868a2bd06b1b8e47c4621f19864c7c507d46fa82) Thanks [@narumiruna](https://github.com/narumiruna)! - Update Pi Inspect to `@radix-ui/react-collapsible` 1.2.8. Raise the minimum versions of `re2js` to 2.13.1 in Pi Starship, `fast-xml-parser` to 5.12.2 and `minimatch` to 11.0.28 in Pi Sync, and `diff` to 10.0.1 in Pi TUI Kit.
+
+## 0.81.0
+
+### Minor Changes
+
+- [#2450](https://github.com/narumiruna/pi-extensions/pull/2450) [`a071dad`](https://github.com/narumiruna/pi-extensions/commit/a071dade1708934ecba24b1f9cd080da6806b42c) Thanks [@narumiruna](https://github.com/narumiruna)! - Plan mode keeps Done visible while you choose tools, shows editing limits and actions in two lines, and asks before changing an answer would discard a note. The split pane now defaults to 45% of the available width and keeps your reading position when the draft changes. The automatic handoff menu shows the result of each choice.
+  
+  Pi TUI Kit API version 25 adds opt-in support for a pinned multi-select action, compact editor status content, and questionnaire note protection. Existing consumers keep their current behavior.
+
 ## 0.80.2
 
 ### Patch Changes

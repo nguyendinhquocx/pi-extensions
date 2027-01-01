@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { UnsupportedAnthropicUsageAuthError } from "./anthropic-auth.js";
 import { isOfficialCodexModel } from "./codex-fast.js";
@@ -7,6 +7,7 @@ import {
   type CodexResetAvailability,
   type CodexResetOption,
   type CodexResetOutcome,
+  codexAccountIdFromAccessToken,
   codexResetActionDescription,
   codexResetCount,
   consumeCodexResetCredit,
@@ -18,10 +19,18 @@ import {
   resetOptionExpiration,
   resolveCodexResetAuth,
 } from "./codex-resets.js";
-import { abortError, awaitWithDeadline, errorMessage, runWithConcurrency, UsageCache } from "./core.js";
+import {
+  abortError,
+  awaitWithDeadline,
+  errorMessage,
+  runWithConcurrency,
+  UsageCache,
+  UsageRateLimitError,
+} from "./core.js";
 import { formatProviderStates, formatUsageStatuslineWithCountdown } from "./format.js";
-import { createOAuthCredentialCandidateReader } from "./oauth-credential-source.js";
-import { UnsupportedOpenAIUsageAuthError } from "./providers/openai-chatgpt.js";
+import { collectOAuthCredentialCandidates, createOAuthCredentialCandidateReader } from "./oauth-credential-source.js";
+import { googleGrantIsCurrent } from "./providers/google-ai-ultra.js";
+import { openAIAuthAccessToken, UnsupportedOpenAIUsageAuthError } from "./providers/openai-chatgpt.js";
 import {
   adapterForProvider,
   isStaleExtensionContextError,
@@ -32,6 +41,7 @@ import {
   UsageAliasRegistrationChangedError,
 } from "./query.js";
 import { createUsageSettingsRuntime, type UsageSettingsRuntime } from "./settings.js";
+import { codexCacheGeneration, querySharedUsage, resetCodexCache } from "./shared-cache.js";
 import type {
   ClaudeUsageSelection,
   PiModel,
@@ -90,9 +100,10 @@ type ProviderIdentity = { adapterId: string; identity: string };
 type QueryOutcome = {
   state: ProviderUsageState;
   cacheFingerprint?: string;
+  cacheExpiresAt?: number;
   queryId?: number;
   fingerprint?: string;
-  aliasObservation?: { registrationIsCurrent: () => boolean; identity: ProviderIdentity | undefined };
+  accountObservation?: { isCurrent: () => boolean; identity: ProviderIdentity | undefined };
   authState?: "unavailable" | "unsupported" | "failed";
   rememberedTargetId?: string;
   usagePolicy?: {
@@ -244,6 +255,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
     }
   };
   let querySequence = 0;
+  const unsharedCodexAccounts = new Set<string>();
   let activeCurrentIdentity: { providerId: string; identity: string; queryId: number | undefined } | undefined;
   let activeContext: ExtensionContext | undefined;
   let sessionActive = false;
@@ -253,7 +265,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
   let statusCountdownTimer: ReturnType<typeof setTimeout> | undefined;
   let statusController: AbortController | undefined;
   let historyController: AbortController | undefined;
-  let publishedAlias: QueryOutcome | undefined;
+  let publishedAccount: QueryOutcome | undefined;
   let antigravityMenu: { generation: number; update: (next: StableCurrent) => void } | undefined;
   let fastRuntime: ReturnType<typeof registerCodexFastMode>;
 
@@ -277,7 +289,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
       const generation = statusGeneration;
       ctx.ui.setStatus(STATUS_KEY, value);
       if (generation === statusGeneration) {
-        publishedAlias = value !== undefined && outcome?.aliasObservation ? outcome : undefined;
+        publishedAccount = value !== undefined && outcome?.accountObservation ? outcome : undefined;
       }
       return true;
     } catch (error) {
@@ -308,23 +320,26 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
     clearStatusValue(ctx, retryProviderId);
   };
 
-  const clearStaleAliasStatus = (ctx: ExtensionContext, rejectedIdentity?: ProviderIdentity) => {
-    const published = publishedAlias;
+  const clearStaleAccountStatus = (ctx: ExtensionContext, rejectedIdentity?: ProviderIdentity) => {
+    const published = publishedAccount;
     if (!published) return;
-    const rejected = rejectedIdentity !== undefined && rejectedIdentity === published.aliasObservation?.identity;
-    if ((rejected || !reportStillCurrent(published)) && published === publishedAlias) {
+    const rejected = rejectedIdentity !== undefined && rejectedIdentity === published.accountObservation?.identity;
+    if ((rejected || !reportStillCurrent(published)) && published === publishedAccount) {
       clearStatusValue(ctx, published.state.providerId);
     }
   };
 
-  const scheduleStatusRefresh = (ctx: ExtensionContext, model: PiModel) => {
+  const scheduleStatusRefresh = (ctx: ExtensionContext, model: PiModel, expiresAt = Date.now() + CACHE_TTL_MS) => {
     clearStatusRefreshTimer();
     const generation = statusGeneration;
-    statusRefreshTimer = setTimeout(() => {
-      statusRefreshTimer = undefined;
-      if (!sessionActive || generation !== statusGeneration) return;
-      startStatusRefresh(ctx, model, true);
-    }, CACHE_TTL_MS);
+    statusRefreshTimer = setTimeout(
+      () => {
+        statusRefreshTimer = undefined;
+        if (!sessionActive || generation !== statusGeneration) return;
+        startStatusRefresh(ctx, model, true, Number.NEGATIVE_INFINITY);
+      },
+      Math.max(0, expiresAt - Date.now()),
+    );
     statusRefreshTimer.unref?.();
   };
 
@@ -378,7 +393,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
       return;
     }
     if (!safeSetStatus(ctx, status.value, outcome)) return;
-    if (shouldSchedule && sessionActive) scheduleStatusRefresh(ctx, model);
+    if (shouldSchedule && sessionActive) scheduleStatusRefresh(ctx, model, outcome.cacheExpiresAt);
     const expiry = status.refreshAt ?? status.nextChangeAt;
     const expiryDelay = expiry === undefined ? undefined : expiry - now;
     if (
@@ -401,7 +416,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
         if (!sessionActive || generation !== statusGeneration) return;
         statusCountdownTimer = undefined;
         if (status.refreshAt !== undefined && Date.now() >= status.refreshAt) {
-          if (reportStillCurrent(outcome)) startStatusRefresh(ctx, model, true);
+          if (reportStillCurrent(outcome)) startStatusRefresh(ctx, model, true, status.refreshAt);
           else if (generation === statusGeneration) clearStatusValue(ctx, outcome.state.providerId);
           return;
         }
@@ -457,8 +472,8 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
     return Object.hasOwn(targets, providerId) ? targets[providerId] : undefined;
   };
 
-  const invalidateAntigravityRegistration = (providerId: string) => {
-    if (providerId !== "antigravity") return;
+  const invalidateObservedAccount = (providerId: string) => {
+    if (providerId !== "antigravity" && providerId !== "google-ai-ultra") return;
     providerIdentities.delete(providerId);
     invalidateProviderState(providerId);
   };
@@ -466,11 +481,13 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
   const reportStillCurrent = (outcome: QueryOutcome): boolean => {
     if (outcome.state.status !== "ready") return true;
     const accountId = usageStateIdentity(outcome.state);
-    const observation = outcome.aliasObservation;
+    const observation = outcome.accountObservation;
     if (observation) {
       if (!observation.identity || providerIdentities.get(accountId) !== observation.identity) return false;
-      if (!observation.registrationIsCurrent()) {
-        invalidateAntigravityRegistration(accountId);
+      const current = observation.isCurrent();
+      if (providerIdentities.get(accountId) !== observation.identity) return false;
+      if (!current) {
+        invalidateObservedAccount(accountId);
         return false;
       }
     }
@@ -488,7 +505,9 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
     deadlineAt = Date.now() + DEFAULT_TIMEOUT_MS,
     apiRequest?: ApiQueryRequest,
     identityProviderId = adapter.id,
+    backgroundReusableSince?: number,
   ): Promise<QueryOutcome> => {
+    const reusableSince = backgroundReusableSince ?? (force ? Date.now() : Number.NEGATIVE_INFINITY);
     const expectedPolicy = usagePolicy(adapter.id);
     const expectedSessionGeneration = sessionGeneration;
     const expectedSessionId = ctx.sessionManager.getSessionId();
@@ -517,7 +536,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
       if (displayState === "current" || aliasRegistration) {
         const model = ctx.model;
         if (aliasRegistration?.isCurrent() === false && modelIdentity(model) === expectedModelIdentity) {
-          invalidateAntigravityRegistration(identityProviderId);
+          invalidateObservedAccount(identityProviderId);
           throw new UsageAliasRegistrationChangedError("Usage alias registration changed.");
         }
         if (JSON.stringify(model) !== expectedModel) {
@@ -594,6 +613,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
         "baseten",
         "command-code",
         "deepseek",
+        "google-ai-ultra",
         "minimax",
         "minimax-cn",
         "mistral",
@@ -641,56 +661,75 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
       adapter.id,
       JSON.stringify({
         auth: auth.fingerprint,
+        grant: auth.googleGrant?.revision,
         target: expectedTargetId,
         policy: expectedPolicy,
         registration: adapter.id === "antigravity" ? aliasRegistration?.baseUrl : undefined,
       }),
     );
     if (adapter.id === "openai" && !auth.openaiCompanion) invalidateProviderState(identityProviderId);
-    const registrationIsCurrent = auth.sameOriginAlias?.registrationIsCurrent ?? aliasRegistration?.isCurrent;
-    const aliasObservation = registrationIsCurrent && {
-      registrationIsCurrent,
+    const grant = auth.googleGrant;
+    const isCurrent = grant
+      ? () =>
+          googleGrantIsCurrent(grant, collectOAuthCredentialCandidates(pi, ctx, identityProviderId, credentialReader))
+      : (auth.sameOriginAlias?.registrationIsCurrent ?? aliasRegistration?.isCurrent);
+    const accountObservation = isCurrent && {
+      isCurrent,
       identity: providerIdentities.get(identityProviderId),
     };
+    const directZai = (adapter.id === "zai" || adapter.id === "zai-coding-cn") && auth.model.api !== "pi-virtual";
     let retryableAuthChanged = false;
+    let guardFailed = false;
     const guard = async () => {
-      checkOwnership();
-      if (signal.aborted || requestContextChanged()) {
-        if (apiRequest && !signal.aborted) throw staleUsageQuery();
-        throw abortError();
-      }
-      if (!requiresRequestBoundaryGuard) return;
-      const revalidated = await awaitWithDeadline(
-        resolveUsageAuth(ctx, adapter, undefined, credentialReader, credentialCandidates, undefined, {
+      try {
+        checkOwnership();
+        if (signal.aborted || requestContextChanged()) {
+          if (apiRequest && !signal.aborted) throw staleUsageQuery();
+          throw abortError();
+        }
+        if (!requiresRequestBoundaryGuard) return;
+        const revalidated = await awaitWithDeadline(
+          resolveUsageAuth(ctx, adapter, undefined, credentialReader, credentialCandidates, undefined, {
+            signal,
+            checkCurrent: checkOwnership,
+            providerId: identityProviderId,
+          }),
           signal,
-          checkCurrent: checkOwnership,
-          providerId: identityProviderId,
-        }),
-        signal,
-        Math.max(1, deadlineAt - Date.now()),
-        `revalidating ${providerName} runtime auth`,
-      );
-      checkOwnership();
-      if (signal.aborted || requestContextChanged()) {
-        if (apiRequest && !signal.aborted) throw staleUsageQuery();
-        throw abortError();
-      }
-      if (revalidated?.fingerprint !== auth.fingerprint) {
-        if (apiRequest) {
-          providerIdentities.delete(identityProviderId);
-          invalidateProviderState(identityProviderId);
-          throw staleUsageQuery();
+          Math.max(1, deadlineAt - Date.now()),
+          `revalidating ${providerName} runtime auth`,
+        );
+        checkOwnership();
+        if (signal.aborted || requestContextChanged()) {
+          if (apiRequest && !signal.aborted) throw staleUsageQuery();
+          throw abortError();
         }
-        if (alias || ["deepseek", "minimax", "minimax-cn"].includes(adapter.id)) {
-          retryableAuthChanged = true;
-          throw new Error(`${providerName} runtime credential changed during the usage query.`);
+        if (revalidated?.fingerprint !== auth.fingerprint) {
+          if (apiRequest) {
+            providerIdentities.delete(identityProviderId);
+            invalidateProviderState(identityProviderId);
+            throw staleUsageQuery();
+          }
+
+          if (alias || directZai || ["deepseek", "google-ai-ultra", "minimax", "minimax-cn"].includes(adapter.id)) {
+            retryableAuthChanged = true;
+            throw new Error(`${providerName} runtime credential changed during the usage query.`);
+          }
+          throw abortError();
         }
-        throw abortError();
+      } catch (error) {
+        guardFailed = true;
+        throw error;
       }
     };
-    let queryFingerprint = adapter.targets
-      ? `${auth.fingerprint}:target:${expectedTargetId ?? "unresolved"}`
-      : auth.fingerprint;
+    const codexAccount =
+      adapter.id === "openai-codex"
+        ? codexAccountIdFromAccessToken(openAIAuthAccessToken(auth) ?? "")
+        : auth.openaiCompanion?.headers["ChatGPT-Account-Id"];
+    const generation = () =>
+      !codexAccount ? "" : unsharedCodexAccounts.has(codexAccount) ? undefined : codexCacheGeneration(codexAccount);
+    const resetGeneration = generation();
+    const fingerprint = resetGeneration ? `${auth.fingerprint}:reset:${resetGeneration}` : auth.fingerprint;
+    let queryFingerprint = adapter.targets ? `${fingerprint}:target:${expectedTargetId ?? "unresolved"}` : fingerprint;
     let failureKey = accountKey(identityProviderId, queryFingerprint);
     setBoundedMap(latestQueries, failureKey, queryId, MAX_ACCOUNT_STATES);
     try {
@@ -742,7 +781,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
           rememberedTargetId: expectedTargetId,
         };
       }
-      queryFingerprint = adapter.targets ? `${auth.fingerprint}:target:${target.targetId ?? "none"}` : auth.fingerprint;
+      queryFingerprint = adapter.targets ? `${fingerprint}:target:${target.targetId ?? "none"}` : fingerprint;
       failureKey = accountKey(identityProviderId, queryFingerprint);
       if (displayState === "current") {
         transitionCurrentIdentity(identityProviderId, queryFingerprint);
@@ -750,7 +789,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
       checkOwnership();
       setBoundedMap(latestQueries, failureKey, queryId, MAX_ACCOUNT_STATES);
       const canReuseReport = !force && adapter.id !== "antigravity";
-      const cached = canReuseReport ? cache.get(identityProviderId, queryFingerprint) : undefined;
+      const cached = canReuseReport ? cache.getEntry(identityProviderId, queryFingerprint) : undefined;
       checkOwnership();
       if (cached) {
         return {
@@ -760,10 +799,11 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
             providerName,
             displayState,
             status: "ready",
-            report: { ...cached, providerName },
+            report: { ...cached.report, providerName },
           },
+          cacheExpiresAt: cached.expiresAt,
           fingerprint: auth.fingerprint,
-          aliasObservation,
+          accountObservation,
           rememberedTargetId: expectedTargetId,
         };
       }
@@ -782,23 +822,79 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
           rememberedTargetId: expectedTargetId,
         };
       }
-      if (apiRequest || alias) await guard();
-      checkOwnership();
       failureBackoff.delete(failureKey);
-      const queryTimeoutMs = Math.max(
-        1,
-        deadlineAt - Date.now() - (adapter.id === "command-code" ? COMMAND_CODE_REVALIDATION_RESERVE_MS : 0),
-      );
-      const report = await queryProviderUsage(
-        adapter,
-        auth,
-        signal,
-        queryTimeoutMs,
-        requiresRequestBoundaryGuard ? guard : undefined,
-        target.targetId,
-      );
-      if (requiresRequestBoundaryGuard) await guard();
-      checkOwnership();
+      const query = async (onRateLimit?: (retryAt: number) => void) => {
+        if (apiRequest || alias) await guard();
+        checkOwnership();
+        const queryTimeoutMs = Math.max(
+          1,
+          deadlineAt - Date.now() - (adapter.id === "command-code" ? COMMAND_CODE_REVALIDATION_RESERVE_MS : 0),
+        );
+        return queryProviderUsage(
+          adapter,
+          { ...auth, onRateLimit },
+          signal,
+          queryTimeoutMs,
+          requiresRequestBoundaryGuard ? guard : undefined,
+          target.targetId,
+        );
+      };
+      const canShareReport =
+        resetGeneration !== undefined &&
+        adapter.id !== "antigravity" &&
+        (adapter.id !== "openai" || auth.openaiCompanion);
+      let checkedBeforeWrite = false;
+      const checkPublication = () => {
+        checkOwnership();
+        if (generation() !== resetGeneration) {
+          if (apiRequest) throw staleUsageQuery();
+          retryableAuthChanged = true;
+          throw new Error("Codex usage was reset during the query.");
+        }
+        if (apiRequest && latestQueries.get(failureKey) !== queryId) throw staleUsageQuery();
+      };
+      const { report, createdAt } = await (canShareReport
+        ? querySharedUsage({
+            key: createHash("sha256")
+              .update(JSON.stringify([adapter.id, identityProviderId, queryFingerprint, expectedPolicy?.claudeUsage]))
+              .digest("hex"),
+            accountKey: createHash("sha256")
+              .update(JSON.stringify([adapter.id, auth.openaiCompanion?.headers ?? auth.headers]))
+              .digest("hex"),
+            providerId: adapter.id,
+            secrets: auth.cacheSecrets ?? auth.secrets,
+            validate: requiresRequestBoundaryGuard ? guard : undefined,
+            checkCurrent: () => {
+              checkPublication();
+              checkedBeforeWrite = true;
+            },
+            ttlMs: CACHE_TTL_MS,
+            reusableSince,
+            ignoreEarlierRateLimit: force && !apiRequest && backgroundReusableSince === undefined,
+            discardOnFailure: adapter.invalidateCacheOnFailure === true,
+            deadlineAt,
+            signal,
+            query,
+          })
+        : query().then((report) => ({ report, createdAt: Date.now() }))
+      ).catch(async (error) => {
+        if (
+          !checkedBeforeWrite &&
+          !guardFailed &&
+          requiresRequestBoundaryGuard &&
+          (apiRequest ||
+            adapter.id === "google-ai-ultra" ||
+            (canShareReport && error instanceof UsageRateLimitError)) &&
+          !isAbortError(error) &&
+          !isStaleExtensionContextError(error) &&
+          !(error instanceof Error && error.name === "UsageStaleContextError")
+        ) {
+          await guard();
+        }
+        throw error;
+      });
+      if (!checkedBeforeWrite && requiresRequestBoundaryGuard) await guard();
+      checkPublication();
       if (
         signal.aborted ||
         expectedSessionGeneration !== sessionGeneration ||
@@ -807,10 +903,9 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
         throw abortError();
       const publicationIsCurrent = !requestContextChanged();
       const effectiveReport = { ...report, providerName };
-      if (apiRequest && latestQueries.get(failureKey) !== queryId) throw staleUsageQuery();
       if (publicationIsCurrent && latestQueries.get(failureKey) === queryId) {
         failureBackoff.delete(failureKey);
-        cache.set(identityProviderId, queryFingerprint, effectiveReport);
+        cache.set(identityProviderId, queryFingerprint, effectiveReport, createdAt);
       }
       checkOwnership();
       return {
@@ -823,9 +918,10 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
           report: effectiveReport,
         },
         cacheFingerprint: queryFingerprint,
+        cacheExpiresAt: createdAt + CACHE_TTL_MS,
         queryId,
         fingerprint: auth.fingerprint,
-        aliasObservation,
+        accountObservation,
         rememberedTargetId: expectedTargetId,
       };
     } catch (error) {
@@ -865,6 +961,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
           deadlineAt,
           undefined,
           identityProviderId,
+          backgroundReusableSince ?? (force ? undefined : Number.NEGATIVE_INFINITY),
         );
       }
       const message = errorMessage(error);
@@ -887,7 +984,10 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
           status: "query-failed",
           message,
         },
-        fingerprint: alias && retryableAuthChanged ? undefined : auth.fingerprint,
+        fingerprint:
+          (alias || directZai || adapter.id === "google-ai-ultra") && retryableAuthChanged
+            ? undefined
+            : auth.fingerprint,
         rememberedTargetId: expectedTargetId,
       };
     }
@@ -979,15 +1079,25 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
       if (state.status !== "ready") {
         return { status: "unavailable", providerId, reason: state.status };
       }
-      const entry = outcome.cacheFingerprint ? cache.getEntry(providerId, outcome.cacheFingerprint) : undefined;
-      if (
-        !entry ||
-        entry.report !== state.report ||
-        latestQueries.get(accountKey(providerId, outcome.cacheFingerprint)) !== outcome.queryId
-      ) {
+      const fingerprint = outcome.cacheFingerprint;
+      if (!fingerprint) throw staleUsageQuery();
+      const entry = cache.getEntry(providerId, fingerprint);
+      checkCurrent();
+      if (!entry || entry.report !== state.report) throw staleUsageQuery();
+      let accountCurrent = true;
+      if (adapter.id === "google-ai-ultra") {
+        const authCurrent = await outcomeStillCurrent(ctx, ctx.model, undefined, outcome, signal);
+        checkCurrent();
+        accountCurrent = authCurrent && reportStillCurrent(outcome);
+        checkCurrent();
+        if (!cache.hasReport(providerId, fingerprint, state.report)) throw staleUsageQuery();
+      }
+      if (latestQueries.get(accountKey(providerId, fingerprint)) !== outcome.queryId) throw staleUsageQuery();
+      if (!accountCurrent) {
+        const observed = outcome.accountObservation?.identity;
+        if (observed && providerIdentities.get(providerId) === observed) invalidateObservedAccount(providerId);
         throw staleUsageQuery();
       }
-      checkCurrent();
       return {
         status: "ready",
         providerId,
@@ -1053,6 +1163,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
     model: PiModel | undefined,
     force: boolean,
     signal: AbortSignal,
+    backgroundReusableSince?: number,
   ): Promise<QueryOutcome> => {
     const adapter = resolveUsageAdapter(ctx, model?.provider);
     if (!adapter) {
@@ -1071,10 +1182,26 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
         },
       };
     }
-    return queryAdapterState(ctx, adapter, "current", force, signal, 0, undefined, undefined, model?.provider);
+    return queryAdapterState(
+      ctx,
+      adapter,
+      "current",
+      force,
+      signal,
+      0,
+      undefined,
+      undefined,
+      model?.provider,
+      backgroundReusableSince,
+    );
   };
 
-  const refreshCurrentStatus = async (ctx: ExtensionContext, model: PiModel | undefined, force: boolean) => {
+  const refreshCurrentStatus = async (
+    ctx: ExtensionContext,
+    model: PiModel | undefined,
+    force: boolean,
+    backgroundReusableSince?: number,
+  ) => {
     const adapter = resolveUsageAdapter(ctx, model?.provider);
     if (!adapter || !model) {
       const providerId = model?.provider ?? "none";
@@ -1109,11 +1236,15 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
     const ownsStatus = () => sessionActive && generation === statusGeneration && !controller.signal.aborted;
     try {
       if (!safeSetStatus(ctx, "checking")) return;
-      const outcome = await queryCurrentState(ctx, model, force, controller.signal);
+      const outcome = await queryCurrentState(ctx, model, force, controller.signal, backgroundReusableSince);
       if (!ownsStatus()) return;
       const stable = await outcomeStillCurrent(ctx, model, generation, outcome, controller.signal);
       if (!ownsStatus()) return;
       if (!stable) {
+        if (adapter.id === "google-ai-ultra") {
+          publishStatus(ctx, changedAccountOutcome(outcome), model, true);
+          return;
+        }
         queueMicrotask(() => {
           if (sessionActive && generation === statusGeneration) startStatusRefresh(ctx, ctx.model, false);
         });
@@ -1140,8 +1271,13 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
     }
   };
 
-  const startStatusRefresh = (ctx: ExtensionContext, model: PiModel | undefined, force: boolean) => {
-    void refreshCurrentStatus(ctx, model, force).catch((error) => {
+  const startStatusRefresh = (
+    ctx: ExtensionContext,
+    model: PiModel | undefined,
+    force: boolean,
+    backgroundReusableSince?: number,
+  ) => {
+    void refreshCurrentStatus(ctx, model, force, backgroundReusableSince).catch((error) => {
       if (isStaleExtensionContextError(error) || isAbortError(error)) return;
       const message = errorMessage(error);
       console.error("[pi-usage] refresh failed:", message);
@@ -1166,11 +1302,15 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
         !ctx ||
         !sessionActive ||
         session !== ctx.sessionManager ||
-        sessionId !== ctx.sessionManager.getSessionId() ||
-        providerId !== ctx.model?.provider
+        sessionId !== ctx.sessionManager.getSessionId()
       )
         return;
 
+      if (providerId === "google-ai-ultra") {
+        usageApi?.cancelStaleRefresh(ctx, providerId);
+        invalidateObservedAccount(providerId);
+      }
+      if (providerId !== ctx.model?.provider) return;
       clearStatus(ctx);
       const generation = sessionGeneration;
       queueMicrotask(() => {
@@ -1188,7 +1328,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
         } catch {
           return;
         }
-        startStatusRefresh(current, current.model, true);
+        startStatusRefresh(current, current.model, true, Number.NEGATIVE_INFINITY);
       });
     } catch {}
   });
@@ -1223,7 +1363,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
   const outcomeStillCurrent = async (
     ctx: ExtensionContext,
     model: PiModel | undefined,
-    generation: number,
+    generation: number | undefined,
     outcome: QueryOutcome,
     signal: AbortSignal,
   ): Promise<boolean> => {
@@ -1232,7 +1372,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
     const stillCurrent = () =>
       !signal.aborted &&
       usagePolicyIsCurrent(outcome.usagePolicy) &&
-      generation === statusGeneration &&
+      (generation === undefined || generation === statusGeneration) &&
       modelIdentity(ctx.model) === modelIdentity(model) &&
       (!adapter?.targets || selectedTarget(identityProviderId) === outcome.rememberedTargetId);
     if (!stillCurrent()) return false;
@@ -1326,16 +1466,11 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
       });
       if (!result || controller.signal.aborted || generation !== statusGeneration) return undefined;
       if (result.stable && reportStillCurrent(result.outcome)) return { outcome: result.outcome, model };
-      clearStaleAliasStatus(ctx);
+      clearStaleAccountStatus(ctx);
       force = false;
     }
     ctx.ui.notify("The active model or account kept changing; reopen /usage to retry.", "warning");
     return undefined;
-  };
-
-  const publishStableCurrent = (ctx: ExtensionCommandContext, current: StableCurrent) => {
-    if (current.model) publishStatus(ctx, current.outcome, current.model, sessionActive);
-    else safeSetStatus(ctx, undefined);
   };
 
   const showMenu = async (ctx: ExtensionCommandContext): Promise<void> => {
@@ -1345,6 +1480,16 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
     const menuSessionGeneration = sessionGeneration;
     let menuGeneration = -1;
     let initialLoad = true;
+    let resume: { timer: ReturnType<typeof setTimeout>; model: PiModel; expiresAt: number } | undefined;
+    const publishStableCurrent = (ctx: ExtensionCommandContext, current: StableCurrent) => {
+      resume = undefined;
+      if (!current.model) return safeSetStatus(ctx, undefined);
+      const { cacheExpiresAt } = current.outcome;
+      publishStatus(ctx, { ...current.outcome, cacheExpiresAt: undefined }, current.model, sessionActive);
+      if (statusRefreshTimer && cacheExpiresAt !== undefined && current.outcome.state.providerId !== "antigravity") {
+        resume = { timer: statusRefreshTimer, model: current.model, expiresAt: cacheExpiresAt };
+      }
+    };
     activeControllers.add(controller);
     try {
       if (isOfficialCodexModel(ctx.model)) {
@@ -1371,6 +1516,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
       let current = stableCurrent.outcome;
       let visibleStates: ProviderUsageState[] = [current.state];
       let configuredAntigravity: QueryOutcome | undefined;
+      let configuredGoogle: QueryOutcome | undefined;
       const replaceVisibleAntigravity = (next: ProviderUsageState) => {
         visibleStates = visibleStates.map((state) => (usageStateIdentity(state) === "antigravity" ? next : state));
       };
@@ -1411,10 +1557,13 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
         return next;
       };
       const showConfiguredProvider = (revalidated: StableCurrent, outcome: QueryOutcome) => {
+        if (controller.signal.aborted || statusGeneration !== menuGeneration) return;
         if (revalidated.model?.provider !== "antigravity") {
           stableCurrent = revalidated;
           current = revalidated.outcome;
+          if (revalidated.model?.provider === "google-ai-ultra") publishStableCurrent(ctx, revalidated);
         }
+        configuredGoogle = outcome.state.providerId === "google-ai-ultra" ? outcome : undefined;
         visibleStates = [
           usageStateIdentity(outcome.state) === usageStateIdentity(current.state)
             ? current.state
@@ -1595,16 +1744,16 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
             const now = Date.now();
             const displayStates = visibleStates.map((state) => {
               if (state === current.state) return antigravityMenuState(currentState, now);
-              if (
-                state.providerId === "antigravity" &&
-                configuredAntigravity &&
-                !reportStillCurrent(configuredAntigravity)
-              ) {
-                return changedAccountOutcome(configuredAntigravity).state;
-              }
+              const configured =
+                state.providerId === "antigravity"
+                  ? configuredAntigravity
+                  : state.providerId === "google-ai-ultra"
+                    ? configuredGoogle
+                    : undefined;
+              if (configured && !reportStillCurrent(configured)) return changedAccountOutcome(configured).state;
               return antigravityMenuState(state, now);
             });
-            if (currentState !== current.state && statusGeneration === menuGeneration) clearStaleAliasStatus(ctx);
+            if (currentState !== current.state && statusGeneration === menuGeneration) clearStaleAccountStatus(ctx);
             const fastAvailability = fastRuntime.availability(ctx.model);
             const targetState = actionableTargetState();
             const targetAdapter = adapterForProvider(targetState?.providerId);
@@ -1968,7 +2117,13 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
                     throw new Error("The active Codex model or account changed; the reset was not used.");
                   }
                   const outcome = await consumeCodexResetCredit(auth, option, attemptId, signal, DEFAULT_TIMEOUT_MS);
+                  const account = auth.headers["chatgpt-account-id"];
+                  if (account) {
+                    if (resetCodexCache(account)) unsharedCodexAccounts.delete(account);
+                    else unsharedCodexAccounts.add(account);
+                  }
                   invalidateAdapterState("openai-codex");
+                  invalidateAdapterState("openai");
                   const model = ctx.model;
                   if (modelIdentity(model) !== expectedModel) return { outcome };
                   const refreshed = await queryCurrentState(ctx, model, true, signal);
@@ -2052,6 +2207,18 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
                 (signal) => queryStableAdapterState(ctx, adapter, "configured", false, signal),
               );
               if (!outcome) return { kind: "back" };
+            } else if (adapter.id === "google-ai-ultra") {
+              const queriedOutcome = outcome;
+              const confirmed = await runMenuOperation(
+                ctx,
+                `Revalidating ${adapter.displayName} usage…`,
+                controller.signal,
+                (signal) => confirmForPublication(ctx, revalidated.model, menuGeneration, queriedOutcome, signal),
+              );
+              if (!confirmed || controller.signal.aborted || statusGeneration !== menuGeneration) {
+                return { kind: "back" };
+              }
+              if (!confirmed.canPublish()) outcome = changedAccountOutcome(queriedOutcome);
             }
             showConfiguredProvider(revalidated, outcome);
             return { kind: "back" };
@@ -2157,15 +2324,33 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
                     );
                   });
             if (!gated || controller.signal.aborted || statusGeneration !== menuGeneration) return { kind: "stay" };
+            const googleOutcome =
+              revalidated.outcome.state.providerId === "google-ai-ultra"
+                ? revalidated.outcome
+                : settled.find(
+                    (result): result is PromiseFulfilledResult<QueryOutcome> =>
+                      result.status === "fulfilled" && result.value.state.providerId === "google-ai-ultra",
+                  )?.value;
             const confirmed =
-              gated.length === 0
+              gated.length === 0 && !googleOutcome
                 ? []
-                : await runMenuOperation(ctx, "Confirming subscription accounts…", controller.signal, (signal) =>
-                    Promise.all(
-                      gated.map((outcome) =>
-                        confirmForPublication(ctx, revalidated.model, menuGeneration, outcome, signal),
-                      ),
-                    ),
+                : await runMenuOperation(
+                    ctx,
+                    "Confirming subscription accounts…",
+                    controller.signal,
+                    async (signal) => {
+                      const results = await Promise.all(
+                        gated.map((outcome) =>
+                          confirmForPublication(ctx, revalidated.model, menuGeneration, outcome, signal),
+                        ),
+                      );
+                      if (googleOutcome) {
+                        results.push(
+                          await confirmForPublication(ctx, revalidated.model, menuGeneration, googleOutcome, signal),
+                        );
+                      }
+                      return results;
+                    },
                   );
             if (
               !confirmed ||
@@ -2175,11 +2360,11 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
             ) {
               return { kind: "stay" };
             }
-            let rejectedAliasIdentity: ProviderIdentity | undefined;
+            let rejectedAccountIdentity: ProviderIdentity | undefined;
             const publishable = new Map(
               confirmed.map(({ accountId, outcome, canPublish }) => {
                 if (canPublish()) return [accountId, outcome] as const;
-                if (outcome.aliasObservation) rejectedAliasIdentity = outcome.aliasObservation.identity;
+                if (accountId === currentProviderId) rejectedAccountIdentity = outcome.accountObservation?.identity;
                 return [accountId, changedAccountOutcome(outcome)] as const;
               }),
             );
@@ -2188,9 +2373,13 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
             const currentOutcome =
               latestCurrent ??
               (previous.usagePolicy || !reportStillCurrent(previous) ? changedAccountOutcome(previous) : previous);
-            clearStaleAliasStatus(ctx, rejectedAliasIdentity);
+            clearStaleAccountStatus(ctx, rejectedAccountIdentity);
             stableCurrent = { outcome: currentOutcome, model: revalidated.model };
+            if (currentProviderId === "google-ai-ultra" && currentOutcome.state.status === "ready") {
+              publishStableCurrent(ctx, stableCurrent);
+            }
             current = stableCurrent.outcome;
+            configuredGoogle = currentProviderId === "google-ai-ultra" ? undefined : publishable.get("google-ai-ultra");
             visibleStates = [
               current.state,
               ...queriedStates
@@ -2213,7 +2402,10 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
       if (menuGeneration === statusGeneration) {
         if (initialLoad && ctx.model?.provider === "antigravity") {
           clearStatusValue(ctx, ctx.model.provider);
-        } else clearStaleAliasStatus(ctx);
+        } else clearStaleAccountStatus(ctx);
+        if (sessionActive && resume && statusRefreshTimer === resume.timer) {
+          scheduleStatusRefresh(ctx, resume.model, resume.expiresAt);
+        }
       }
     }
   };
@@ -2236,7 +2428,7 @@ export default function usageExtension(pi: ExtensionAPI, dependencies: UsageExte
   });
   pi.on("session_start", async (_event, ctx) => {
     activeContext = ctx;
-    publishedAlias = undefined;
+    publishedAccount = undefined;
     failureBackoff.clear();
     latestQueries.clear();
     providerQueries.clear();

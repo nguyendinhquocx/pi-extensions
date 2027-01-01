@@ -3,6 +3,15 @@ import type { UsageReport } from "./types.js";
 
 type UsageCacheChangeReason = "updated" | "invalidated";
 
+export class UsageRateLimitError extends Error {
+  constructor(
+    message: string,
+    readonly retryAt: number,
+  ) {
+    super(message);
+  }
+}
+
 export class UsageCache {
   private readonly entries = new Map<string, { providerId: string; createdAt: number; report: UsageReport }>();
   private readonly ttlMs: number;
@@ -41,6 +50,11 @@ export class UsageCache {
     this.notifyChanges(this.sweepExpired(now));
     const entry = this.entries.get(cacheKey(providerId, fingerprint));
     return entry ? { report: entry.report, expiresAt: entry.createdAt + this.ttlMs } : undefined;
+  }
+
+  hasReport(providerId: string, fingerprint: string, report: UsageReport, now = Date.now()): boolean {
+    const entry = this.entries.get(cacheKey(providerId, fingerprint));
+    return entry !== undefined && entry.report === report && now < entry.createdAt + this.ttlMs;
   }
 
   set(providerId: string, fingerprint: string, report: UsageReport, now = Date.now()): void {

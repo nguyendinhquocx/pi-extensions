@@ -1,5 +1,30 @@
 # @narumitw/pi-plan-mode
 
+## 0.70.0
+
+### Minor Changes
+
+- [#2454](https://github.com/narumiruna/pi-extensions/pull/2454) [`5f4ba68`](https://github.com/narumiruna/pi-extensions/commit/5f4ba685cdeef66d728735f4d2415fbadfd5bc97) Thanks [@narumiruna](https://github.com/narumiruna)! - Expand the Plan mode read-only bash allowlist with reviewed system diagnostic commands.
+
+### Patch Changes
+
+- [#2457](https://github.com/narumiruna/pi-extensions/pull/2457) [`dd7270d`](https://github.com/narumiruna/pi-extensions/commit/dd7270d1c64f407d5744d734f938c0a61589ccb6) Thanks [@narumiruna](https://github.com/narumiruna)! - Ask in plain text without probing for a questionnaire or retrying finalization when interactive UI is unavailable. Group independent decisions in one questionnaire without a question count limit. Each question still has 2–4 options.
+- Updated dependencies [[`868a2bd`](https://github.com/narumiruna/pi-extensions/commit/868a2bd06b1b8e47c4621f19864c7c507d46fa82)]:
+  - @narumitw/pi-tui-kit@0.81.1
+
+## 0.69.0
+
+### Minor Changes
+
+- [#2450](https://github.com/narumiruna/pi-extensions/pull/2450) [`a071dad`](https://github.com/narumiruna/pi-extensions/commit/a071dade1708934ecba24b1f9cd080da6806b42c) Thanks [@narumiruna](https://github.com/narumiruna)! - Plan mode keeps Done visible while you choose tools, shows editing limits and actions in two lines, and asks before changing an answer would discard a note. The split pane now defaults to 45% of the available width and keeps your reading position when the draft changes. The automatic handoff menu shows the result of each choice.
+  
+  Pi TUI Kit API version 25 adds opt-in support for a pinned multi-select action, compact editor status content, and questionnaire note protection. Existing consumers keep their current behavior.
+
+### Patch Changes
+
+- Updated dependencies [[`a071dad`](https://github.com/narumiruna/pi-extensions/commit/a071dade1708934ecba24b1f9cd080da6806b42c)]:
+  - @narumitw/pi-tui-kit@0.81.0
+
 ## 0.68.1
 
 ### Patch Changes

@@ -28,6 +28,7 @@ const measurements: Readonly<Record<string, readonly UsageMeasurementV1[]>> = {
   "openai-codex": ["quota", "balance", "reset-time"],
   deepseek: ["balance"],
   "github-copilot": ["quota", "reset-time"],
+  "google-ai-ultra": ["quota", "reset-time"],
   openrouter: ["quota", "spend"],
   "vercel-ai-gateway": ["balance", "spend"],
   "command-code": ["quota", "balance", "spend", "reset-time"],
@@ -362,6 +363,9 @@ export function registerUsageApi(pi: Pick<ExtensionAPI, "events">, callbacks: Us
     observeRegistration(ctx, providerId) {
       if (active && matches(active, ctx)) active.refreshes.get(providerId)?.checkRegistration?.();
     },
+    cancelStaleRefresh(ctx, providerId) {
+      if (active && matches(active, ctx)) active.refreshes.get(providerId)?.cancel("stale-context");
+    },
     stop(ctx) {
       if (!active || ctx.sessionManager !== active.session) return;
       const previous = active;
@@ -401,7 +405,7 @@ function strings(value: unknown): string[] {
   return Array.from(value, text);
 }
 
-function copyReport(report: UsageReportV1, resetMultiplier: number): UsageReportV1 {
+export function copyValidatedReport(report: UsageReportV1, resetMultiplier: 1 | 1_000): UsageReportV1 {
   const kind = report.semantics.kind;
   if (!["consumer-subscription", "api-key", "project"].includes(kind)) throw new Error("Invalid usage semantics.");
   if (!Array.isArray(report.buckets) || !Array.isArray(report.metrics)) throw new Error("Invalid usage arrays.");
@@ -441,7 +445,7 @@ function copyReport(report: UsageReportV1, resetMultiplier: number): UsageReport
 }
 
 export function copyUsageReportForApi(report: UsageReport): UsageReportV1 {
-  return copyReport(report, 1_000);
+  return copyValidatedReport(report, 1_000);
 }
 
 function copyRefreshResult(result: UsageQueryResultV1, providerId: string): UsageQueryResultV1 {
@@ -465,6 +469,6 @@ function copyRefreshResult(result: UsageQueryResultV1, providerId: string): Usag
     providerId,
     source: "refresh",
     expiresAt: result.expiresAt,
-    report: copyReport(result.report, 1),
+    report: copyValidatedReport(result.report, 1),
   };
 }
